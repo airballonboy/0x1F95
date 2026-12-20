@@ -4,10 +4,10 @@
 #include "token.h"
 
 
-class Lexar {
+class Tokenizer {
 public:
-    Lexar();
-    Lexar(const std::string& source, const std::string& path);
+    Tokenizer();
+    Tokenizer(const std::string& source, const std::string& path);
 
     void        getNext();
     void        getAndExpectNext(TokenType tt);
@@ -18,8 +18,8 @@ public:
     void        expectCurrent(std::vector<TokenType> tt);
     std::string tokenToString(Token t);
     Token*      peek();
-    void        pushTokensAfterCurrent(Lexar* l);
-    void        pushTokensAt(size_t index, Lexar* l);
+    void        pushTokensAfterCurrent(Tokenizer* l);
+    void        pushTokensAt(size_t index, Tokenizer* l);
     std::vector<Token> getTokens();
 
     Token* currentToken;

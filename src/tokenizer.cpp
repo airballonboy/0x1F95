@@ -71,7 +71,7 @@ double string_to_double(std::string s) {
     return total;
 }
 
-Lexar::Lexar() {}
+Tokenizer::Tokenizer() {}
 // NOTE:
 // Lexing order should be
 //  1. Single line comments
@@ -81,7 +81,7 @@ Lexar::Lexar() {}
 //  5. Identifiers but check first if it's a keyword
 //  6. Hex
 //  7. Int
-Lexar::Lexar(const std::string& source, const std::string& path) {
+Tokenizer::Tokenizer(const std::string& source, const std::string& path) {
     m_source = source;
     m_filePath = path;
     m_currentLoc.inputPath = path;
@@ -165,7 +165,7 @@ Lexar::Lexar(const std::string& source, const std::string& path) {
     currentToken = &m_tokens.at(currentTokenIndex);
 }
 
-void Lexar::skipSpaces() {
+void Tokenizer::skipSpaces() {
     while (isspace(c)) {
         if (c == '\n') {
             m_currentCharIndex++;
@@ -181,12 +181,12 @@ void Lexar::skipSpaces() {
     }
 }
 
-void Lexar::pushTokensAfterCurrent(Lexar* l) {
+void Tokenizer::pushTokensAfterCurrent(Tokenizer* l) {
     if (l->m_tokens.back().type == TokenType::EndOfFile)
         l->m_tokens.pop_back();
     this->pushTokensAt(currentTokenIndex+1, l);    
 }
-void Lexar::pushTokensAt(size_t index, Lexar* l) {
+void Tokenizer::pushTokensAt(size_t index, Tokenizer* l) {
     if (index > this->m_tokens.size()) std::println(stderr, "ERROR: trying to push a vector of tokens at invalid index");
     std::vector<Token> ts;
     for (int i = 0; i < index; i++) ts.push_back(m_tokens[i]); 
@@ -197,11 +197,11 @@ void Lexar::pushTokensAt(size_t index, Lexar* l) {
     m_tokens = ts;
     currentToken = &m_tokens.at(currentTokenIndex);
 }
-std::vector<Token> Lexar::getTokens() {
+std::vector<Token> Tokenizer::getTokens() {
     return m_tokens;
 }
 
-void Lexar::getNext() {
+void Tokenizer::getNext() {
     if (currentToken->type == TokenType::EndOfFile) {
         std::println("EndOfFile REACHED");
         return;
@@ -209,7 +209,7 @@ void Lexar::getNext() {
     currentTokenIndex++;
     currentToken = &m_tokens.at(currentTokenIndex);// = &m_tokens.at(++m_currentTokenIndex);
 }
-void Lexar::expectNext(TokenType tt) {
+void Tokenizer::expectNext(TokenType tt) {
     if (peek()->type == tt) {
         return;
     }
@@ -218,7 +218,7 @@ void Lexar::expectNext(TokenType tt) {
     std::println(stderr, "{}:{}:{} Lexing error Expected {} but got {}", l.inputPath, l.line, l.offset, printableToken.at(tt), printableToken.at(peek()->type));
 
 }
-void Lexar::expectNext(std::vector<TokenType> tts) {
+void Tokenizer::expectNext(std::vector<TokenType> tts) {
     std::string string_tts = "[ ";
 
     for(const auto& tt : tts) {
@@ -235,7 +235,7 @@ void Lexar::expectNext(std::vector<TokenType> tts) {
     std::println(stderr, "{}:{}:{} Lexing error Expected {} but got {}", l.inputPath, l.line, l.offset, string_tts, printableToken.at(peek()->type));
 
 }
-void Lexar::expectCurrent(TokenType tt) {
+void Tokenizer::expectCurrent(TokenType tt) {
     if (currentToken->type == tt) {
         return;
     }
@@ -243,7 +243,7 @@ void Lexar::expectCurrent(TokenType tt) {
     auto l = currentToken->loc;
     std::println(stderr, "{}:{}:{} Lexing error Expected {} but got {}", l.inputPath, l.line, l.offset, printableToken.at(tt), printableToken.at(currentToken->type));
 }
-void Lexar::expectCurrent(std::vector<TokenType> tts) {
+void Tokenizer::expectCurrent(std::vector<TokenType> tts) {
     std::string string_tts = "[ ";
 
     for(const auto& tt : tts) {
@@ -260,18 +260,18 @@ void Lexar::expectCurrent(std::vector<TokenType> tts) {
     std::println(stderr, "{}:{}:{} Lexing error Expected {} but got {}", l.inputPath, l.line, l.offset, string_tts, printableToken.at(currentToken->type));
 
 }
-void Lexar::getAndExpectNext(TokenType tt) {
+void Tokenizer::getAndExpectNext(TokenType tt) {
     getNext();
     
     expectCurrent(tt);
 }
-void Lexar::getAndExpectNext(std::vector<TokenType> tts) {
+void Tokenizer::getAndExpectNext(std::vector<TokenType> tts) {
     getNext();
 
     expectCurrent(tts);
 }
 
-Token* Lexar::peek() {
+Token* Tokenizer::peek() {
     if (currentToken->type == TokenType::EndOfFile) {
         std::println("EndOfFile REACHED");
         return &m_tokens[currentTokenIndex];
@@ -280,16 +280,16 @@ Token* Lexar::peek() {
 }
 
 
-bool Lexar::isIdentStart(char Char) {
+bool Tokenizer::isIdentStart(char Char) {
     return (isalpha(Char) || (Char == '_'));
 }
-bool Lexar::isIdent(char Char) {
+bool Tokenizer::isIdent(char Char) {
     return (isalnum(Char) || (Char == '_'));
 }
-bool Lexar::isEOF() {
+bool Tokenizer::isEOF() {
     return (c == EOF);
 }
-std::string Lexar::tokenToString(Token t) {
+std::string Tokenizer::tokenToString(Token t) {
     return printableToken.at(t.type);
 }
 
