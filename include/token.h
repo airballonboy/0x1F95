@@ -3,7 +3,16 @@
 #include <unordered_map>
 
 enum class TokenType {
-    Register,
+    Reg_A,
+    Reg_B,
+    Reg_C,
+    Reg_D,
+    Reg_E,
+    Reg_H,
+    Reg_L,
+    Reg_M,
+    Reg_SP,
+    Reg_PSW,
     Instruction,
     IntLit,
     ID,
@@ -42,14 +51,32 @@ static const std::unordered_map<std::string, TokenType> PUNCTUATION = {
     {"-"  , TokenType::Minus},
     {"*"  , TokenType::Mul},
 };
-static const std::unordered_map<std::string, TokenType> KEYWORDS = {
-
+static const std::unordered_map<std::string, TokenType> REGISTERS = {
+    {"A", TokenType::Reg_A},
+    {"B", TokenType::Reg_B},
+    {"C", TokenType::Reg_C},
+    {"D", TokenType::Reg_D},
+    {"E", TokenType::Reg_E},
+    {"H", TokenType::Reg_H},
+    {"L", TokenType::Reg_L},
+    {"M", TokenType::Reg_M},
+    {"SP", TokenType::Reg_SP},
+    {"PSW", TokenType::Reg_PSW},
 };
 
 
 static const std::unordered_map<TokenType, std::string> printableToken = {
     // Terminal
-    {TokenType::Register, "Register"},  
+    {TokenType::Reg_A, "A"},
+    {TokenType::Reg_B, "B"},
+    {TokenType::Reg_C, "C"},
+    {TokenType::Reg_D, "D"},
+    {TokenType::Reg_E, "E"},
+    {TokenType::Reg_H, "H"},
+    {TokenType::Reg_L, "L"},
+    {TokenType::Reg_M, "M"},
+    {TokenType::Reg_SP, "SP"},
+    {TokenType::Reg_PSW, "PSW"},
     {TokenType::Instruction, "Instruction"},
     {TokenType::IntLit, "IntLit"},
     {TokenType::ID, "ID"},
