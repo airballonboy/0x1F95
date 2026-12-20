@@ -1,4 +1,65 @@
 out/
 build/
 
+# CLion / JetBrains IDE
+.idea/
+cmake-build-*/
+
 compile_commands.json
+
+# CMake artifacts (in case of in-source builds)
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+CTestTestfile.cmake
+Testing/
+CMakeUserPresets.json
+.ninja_*
+build.ninja
+# Uncomment if CMake generates Makefiles in the root instead of a build folder:
+# Makefile
+
+# Prerequisites / dependency files
+*.d
+
+# Compiled object files & precompiled headers
+*.o
+*.obj
+*.lo
+*.slo
+*.gch
+*.pch
+
+# Libraries
+*.a
+*.lib
+*.la
+*.so
+*.so.*
+*.dylib
+*.dll
+
+# Executables & debug symbols
+*.exe
+*.out
+*.app
+*.elf
+*.pdb
+*.ilk
+*.map
+*.exp
+*.dSYM/
+
+# Code coverage
+*.gcno
+*.gcda
+*.gcov
+
+# Clang / language server & package manager caches
+.cache/
+vcpkg_installed/
+
+# OS files
+.DS_Store
+Thumbs.db
+Desktop.ini
