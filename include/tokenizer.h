@@ -7,15 +7,15 @@
 class Tokenizer {
 public:
     Tokenizer();
-    Tokenizer(const std::string& source, const std::string& path);
+    Tokenizer(const std::string& path);
 
     void        getNext();
-    void        getAndExpectNext(TokenType tt);
-    void        getAndExpectNext(std::vector<TokenType> tt);
-    void        expectNext(TokenType tt);
-    void        expectNext(std::vector<TokenType> tt);
-    void        expectCurrent(TokenType tt);
-    void        expectCurrent(std::vector<TokenType> tt);
+    bool        getAndExpectNext(TokenType tt);
+    bool        getAndExpectNext(std::vector<TokenType> tt);
+    bool        expectNext(TokenType tt);
+    bool        expectNext(std::vector<TokenType> tt);
+    bool        expectCurrent(TokenType tt);
+    bool        expectCurrent(std::vector<TokenType> tt);
     std::string tokenToString(Token t);
     Token*      peek();
     void        pushTokensAfterCurrent(Tokenizer* l);

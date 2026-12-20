@@ -43,18 +43,23 @@ static const std::unordered_map<std::string, TokenType> PUNCTUATION = {
     {"*"  , TokenType::Mul},
 };
 static const std::unordered_map<std::string, TokenType> KEYWORDS = {
+
 };
 
 
 static const std::unordered_map<TokenType, std::string> printableToken = {
     // Terminal
-    {TokenType::EndOfFile  ,"end of file"},
-    {TokenType::IntLit     ,"integer literal"},
-    // Puncts
-    {TokenType::OParen     ,"`(`"},
-    {TokenType::CParen     ,"`)`"},
-    {TokenType::Mul        ,"`*`"},
-    {TokenType::Minus      ,"`-`"},
-    // Keyword
-    {TokenType::Mov        ,"keyword `MOV`"},
+    {TokenType::Register, "Register"},  
+    {TokenType::Instruction, "Instruction"},
+    {TokenType::IntLit, "IntLit"},
+    {TokenType::ID, "ID"},
+    {TokenType::Colon, "Colon"},
+    {TokenType::SemiColon, "SemiColon"},
+    {TokenType::Sub, "Sub"}, 
+    {TokenType::OParen, "OParen"},
+    {TokenType::CParen, "CParen"},
+    {TokenType::Mul, "Mul"},
+    {TokenType::Minus, "Minus"},
+    {TokenType::Mov, "Mov"},
+    {TokenType::EndOfFile, "EndOfFile"},
 };
