@@ -109,17 +109,17 @@ enum class TokenType {
     Inst_RIM,
     Inst_SIM,
 
-    Instruction,
     IntLit,
+    Quote,
     ID,
     Colon,
+    Comma,
     SemiColon,
     Sub, 
     OParen,
     CParen,
     Mul,
     Minus,
-    Mov,
     EndOfFile
 };
 
@@ -146,6 +146,8 @@ static const std::unordered_map<std::string, TokenType> PUNCTUATION = {
     {":"  , TokenType::Colon},
     {"-"  , TokenType::Minus},
     {"*"  , TokenType::Mul},
+    {"'"  , TokenType::Quote},
+    {","  , TokenType::Comma}
 };
 static const std::unordered_map<std::string, TokenType> REGISTERS = {
     {"A", TokenType::Reg_A},
@@ -362,8 +364,8 @@ static const std::unordered_map<TokenType, std::string> printableToken = {
     {TokenType::Inst_RIM,  "RIM"},
     {TokenType::Inst_SIM,  "SIM"},
 
-    {TokenType::Instruction, "Instruction"},
     {TokenType::IntLit, "IntLit"},
+    {TokenType::Quote, "Quote"},
     {TokenType::ID, "ID"},
     {TokenType::Colon, "Colon"},
     {TokenType::SemiColon, "SemiColon"},
@@ -372,6 +374,6 @@ static const std::unordered_map<TokenType, std::string> printableToken = {
     {TokenType::CParen, "CParen"},
     {TokenType::Mul, "Mul"},
     {TokenType::Minus, "Minus"},
-    {TokenType::Mov, "Mov"},
+    {TokenType::Comma, "Comma"},
     {TokenType::EndOfFile, "EndOfFile"},
 };

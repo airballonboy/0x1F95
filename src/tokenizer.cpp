@@ -100,6 +100,15 @@ Tokenizer::Tokenizer(const std::string& path) {
                 m_currentLoc.offset++;
                 m_currentCharIndex++;
             }
+        } else if (c == '\'') {
+            Loc loc = m_currentLoc;
+            m_currentLoc.offset++;
+            m_currentCharIndex++;
+            if (nc != '\'') 
+                std::println(stderr, "[Error] Cannot work with strings now");
+            m_tokens.push_back({.type = TokenType::IntLit, .loc = loc, .int_value = c});
+            m_currentLoc.offset += 2;
+            m_currentCharIndex  += 2;
         // Checking 1 Char Punctuations
         } else if (PUNCTUATION.contains(std::string() + c)) {
             Loc loc = m_currentLoc;
@@ -120,9 +129,14 @@ Tokenizer::Tokenizer(const std::string& path) {
                 m_currentLoc.offset++;
                 m_currentCharIndex++;
             }
-            // Check Keywords
-            if (KEYWORDS.contains(identString)) {
-                m_tokens.push_back({.type = KEYWORDS.at(identString), .loc = loc, .string_value = identString});
+            // Check Registers
+            if (REGISTERS.contains(identString)) {
+                m_tokens.push_back({.type = REGISTERS.at(identString), .loc = loc, .string_value = identString});
+                continue;
+            }
+            // Check Instructions
+            if (INSTRUCTIONS.contains(identString)) {
+                m_tokens.push_back({.type = INSTRUCTIONS.at(identString), .loc = loc, .string_value = identString});
                 continue;
             }
             m_tokens.push_back({.type = TokenType::ID, .loc = loc, .string_value = identString});
