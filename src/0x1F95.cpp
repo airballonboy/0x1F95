@@ -10,7 +10,7 @@ int main(int argc, char** argv) {
     }
     std::string file = argv[1];
     Tokenizer tokenizer(file);
-    while (!tokenizer.expectNext(TokenType::EndOfFile)) {
+    while (!tokenizer.expectCurrent(TokenType::EndOfFile)) {
         Loc loc = tokenizer.currentToken->loc;
         std::println("{}:{}:{}, {}", loc.inputPath, loc.line, loc.offset, printableToken.at(tokenizer.currentToken->type));
         tokenizer.getNext();
