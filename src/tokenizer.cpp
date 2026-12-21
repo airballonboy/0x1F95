@@ -44,8 +44,9 @@ int8_t hex_string_to_int8(std::string s) {
     for (int i = s.size() - 1, j = 0; i >= 0;j++, i--) {
         if (isdigit(s[i])) {
             total += std::stoi(std::string() + s[i]) * std::pow(16, j);
-        } else if (s[i] > 96 && s[i] < 103) {
-            total += (s[i] - 97 + 10) * std::pow(16, j);
+        } else if (ishex(s[i])) {
+            s[i] = std::tolower(s[i]);
+            total += (s[i] - 'a' + 10) * std::pow(16, j);
         } else {
             std::println(stderr, "ERROR: cannot convert non hex to int");
             exit(1);
