@@ -21,16 +21,20 @@ bool ishex(char chr) {
 bool ishex(std::string s) {
     bool hex = true;
     for (auto& chr : s) {
-        if (!ishex(chr))
+        if (!ishex(chr)) {
             hex = false;
+            break;
+        }
     }
     return hex;
 }
 bool isdigit(std::string s) {
     bool digit = true;
     for (auto& chr : s) {
-        if (!isdigit(chr))
+        if (!isdigit(chr)) {
             digit = false;
+            break;
+        }
     }
     return digit;
 }
