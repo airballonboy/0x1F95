@@ -70,20 +70,59 @@ Instruction Parser::parseInstruction()
         }
 
         // check for the second register
-          m_tokenizer->getNext();
+        m_tokenizer->getNext();
 
         if (!m_tokenizer->expectCurrent(registers))
         {
             std::println(stedrr,"[Error]ExpectedSecondRegister");
             exit(1);
-
-
-
-
         }
 
+        instObj.rhs.type=Reg;
+
+        // Move to to the next token
+        m_tokenizer->getNext();
+    }
+
+    else
+    {
+        std::println(stedrr,"[Error]Instruction {} is not found yet",inst);
+        exit(1);
+       }
+
+       return instObj;
+    
+
+    }
 
 
+
+
+
+
+
+
+
+
+
+}
+Program Parser::parse() {
+    Program program;
+    while (m_tkn->type != TokenType::EndOfFile) {
+        if (is_instruction(*m_tkn)) {
+            parseInstruction();
+        } else if (m_tkn->type == TokenType::ID) {
+            if (!m_tokenizer->getAndExpectNext(TokenType::Colon))
+                std::println("Expected Token `:` but got {}", printableToken.at(m_tkn->type));
+            program.insts.push_back(Instruction(InstType::Label));
+            m_tokenizer->getNext();
+        } else {
+            std::println(stderr, "[Error] Unknown Top-Level Token of type `{}`", printableToken.at(m_tkn->type));
+            exit(1);
+        }
+    }
+    return program;
+}
 
 
     }
