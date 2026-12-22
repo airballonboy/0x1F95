@@ -12,9 +12,11 @@ Architecture:
      tree and extracts classes, single inheritance, constructors, methods, free
      functions, types, and unsupported-feature warnings.
   4. AST-to-Flowgorithm Mapper: Lowers expressions, cin/cout/getline, control flow
-     (if/else, while, do-while, for, switch->if/else, boolean-guarded break/continue/
-     return), std::vector<T> (backing array + logical size + capacity helpers), and
-     classes (parallel field arrays + 1-element counter array indexed by Object ID).
+     (if/else, while, do-while, for, range-based for, std::for_each/for_each_n,
+     switch->if/else, boolean-guarded break/continue/return), std::vector<T>
+     (backing array + logical size + capacity helpers), std::map<K, V> /
+     std::unordered_map<K, V> (parallel key/value arrays + logical size + helpers),
+     and classes (parallel field arrays + 1-element counter array indexed by Object ID).
   5. XML Writer & Pre-Save Validator: Serializes .fprg XML and validates well-formedness,
      schema structure, identifier legality, declarations, and return bindings.
 
@@ -54,45 +56,85 @@ FLOWGORITHM_RESERVED: Set[str] = {
 }
 
 UNSUPPORTED_STL_CONTAINERS: Set[str] = {
-    "map", "unordered_map", "multimap", "unordered_multimap",
+    "multimap", "unordered_multimap",
     "set", "unordered_set", "multiset", "unordered_multiset",
     "list", "forward_list", "deque", "queue", "priority_queue",
     "stack", "array", "pair", "tuple", "span", "optional", "variant",
     "bitset",
+    "shared_ptr", "unique_ptr", "weak_ptr", "function", "thread",
+    "mutex", "atomic", "regex", "stringstream", "istringstream",
+    "ostringstream", "ifstream", "ofstream", "fstream",
+}
+
+UNSUPPORTED_STREAM_MANIPULATORS: Set[str] = {
+    "setw", "setprecision", "fixed", "hex", "oct", "dec",
+    "boolalpha", "noboolalpha", "left", "right", "internal",
+    "setfill", "scientific", "showpoint", "noshowpoint", "showpos",
+    "noshowpos", "uppercase", "nouppercase", "showbase", "noshowbase",
 }
 
 VALID_FPRG_ID_RE = re.compile(r"^[A-Za-z][A-Za-z0-9]*$")
 
 
 @dataclass
-class DiagnosticWarning:
-    """Line-numbered diagnostic warning for unsupported C++ constructs."""
+class Diagnostic:
+    """Line-numbered diagnostic (ERROR or WARNING) for C++ constructs."""
     line: int
     column: int
     message: str
+    severity: str = "WARNING"
 
     def format(self) -> str:
         if self.line > 0:
-            return f"[WARNING {self.line}:{self.column}] {self.message}"
-        return f"[WARNING] {self.message}"
+            return f"[{self.severity} {self.line}:{self.column}] {self.message}"
+        return f"[{self.severity}] {self.message}"
 
 
-class WarningCollector:
-    """Collects deduplicated warnings during C++ AST extraction and lowering."""
+DiagnosticWarning = Diagnostic
+
+
+class UnsupportedFeatureError(Exception):
+    """Raised when conversion encounters unsupported C++ features in strict mode."""
+
+    def __init__(self, errors: List[Diagnostic], warnings: Optional[List[Diagnostic]] = None) -> None:
+        self.errors = list(errors)
+        self.warnings = list(warnings or [])
+        super().__init__("\n".join(err.format() for err in self.errors))
+
+
+class DiagnosticCollector:
+    """Collects deduplicated errors and warnings during C++ AST extraction and lowering."""
 
     def __init__(self) -> None:
-        self.warnings: List[DiagnosticWarning] = []
-        self._seen: Set[Tuple[int, int, str]] = set()
+        self.diagnostics: List[Diagnostic] = []
+        self._seen: Set[Tuple[str, int, int, str]] = set()
 
-    def warn(self, message: str, node: Any = None) -> None:
+    def _add(self, severity: str, message: str, node: Any = None) -> None:
         line, col = 0, 0
         if node is not None and hasattr(node, "start_point"):
             line = int(node.start_point[0]) + 1
             col = int(node.start_point[1]) + 1
-        key = (line, col, message)
+        key = (severity, line, col, message)
         if key not in self._seen:
             self._seen.add(key)
-            self.warnings.append(DiagnosticWarning(line, col, message))
+            self.diagnostics.append(Diagnostic(line, col, message, severity=severity))
+
+    def warn(self, message: str, node: Any = None) -> None:
+        self._add("WARNING", message, node)
+
+    def error(self, message: str, node: Any = None) -> None:
+        self._add("ERROR", message, node)
+
+    @property
+    def warnings(self) -> List[Diagnostic]:
+        return [d for d in self.diagnostics if d.severity == "WARNING"]
+
+    @property
+    def errors(self) -> List[Diagnostic]:
+        return [d for d in self.diagnostics if d.severity == "ERROR"]
+
+
+WarningCollector = DiagnosticCollector
 
 
 # ==============================================================================
@@ -342,9 +384,13 @@ def parse_cpp_with_treesitter(source_bytes: bytes) -> Any:
 
 @dataclass
 class CppTypeSpec:
-    kind: str  # "scalar" | "array" | "vector" | "class" | "void" | "auto"
+    kind: str  # "scalar" | "array" | "vector" | "map" | "pair" | "map_iter" | "class" | "void" | "auto"
     flow_type: str  # "Integer" | "Real" | "String" | "Boolean" | "None"
     elem_type: Optional["CppTypeSpec"] = None
+    key_type: Optional["CppTypeSpec"] = None
+    val_type: Optional["CppTypeSpec"] = None
+    is_ordered_map: bool = True
+    iter_target: Optional[str] = None
     class_name: Optional[str] = None
     array_size_node: Any = None
     is_ref: bool = False
@@ -440,10 +486,27 @@ class CppAstExtractor:
 
     def extract(self, root: Any) -> ExtractedCppUnit:
         if getattr(root, "has_error", False):
-            self.warnings.warn(
-                "Syntax error(s) detected in input C++ file by tree-sitter-cpp; attempting best-effort conversion.",
-                root,
-            )
+            reported = False
+
+            def find_syntax_errors(n: Any) -> None:
+                nonlocal reported
+                nt = getattr(n, "type", "")
+                if nt == "ERROR" or getattr(n, "is_missing", False):
+                    reported = True
+                    self.warnings.error(
+                        f"Syntax error detected near '{node_text(n)[:40].strip()}'.",
+                        n,
+                    )
+                    return
+                for ch in getattr(n, "children", []):
+                    find_syntax_errors(ch)
+
+            find_syntax_errors(root)
+            if not reported:
+                self.warnings.error(
+                    "Syntax error(s) detected in input C++ file by tree-sitter-cpp.",
+                    root,
+                )
         self._discover_classes(root)
         self._extract_top_level(root)
         self._resolve_inheritance()
@@ -470,7 +533,7 @@ class CppAstExtractor:
     def _extract_top_level(self, node: Any) -> None:
         for ch in node.named_children:
             t = ch.type
-            if t in ("preproc_include", "using_declaration", "alias_declaration", "type_definition"):
+            if t in ("preproc_include", "using_declaration", "alias_declaration", "type_definition", "empty_declaration"):
                 continue
             elif t == "comment":
                 cleaned = self._clean_comment(node_text(ch))
@@ -485,14 +548,24 @@ class CppAstExtractor:
                         self.unit.macros[node_text(nm).strip()] = vtxt
             elif t == "preproc_function_def":
                 nm = ch.child_by_field_name("name")
-                self.warnings.warn(f"Function-like preprocessor macro '{node_text(nm)}' is not supported.", ch)
+                self.warnings.error(f"Function-like preprocessor macro '{node_text(nm)}' is not supported yet.", ch)
             elif t == "template_declaration":
-                self.warnings.warn(
-                    "C++ templates ('template<...>') are not supported in Flowgorithm; skipping declaration.",
+                self.warnings.error(
+                    "C++ templates ('template<...>') are not supported yet in Flowgorithm.",
                     ch,
                 )
             elif t == "union_specifier":
-                self.warnings.warn("C++ 'union' types are not supported in Flowgorithm.", ch)
+                self.warnings.error("C++ 'union' types are not supported yet in Flowgorithm.", ch)
+            elif t == "enum_specifier":
+                self.warnings.error("C++ 'enum' types are not supported yet in Flowgorithm.", ch)
+            elif t == "linkage_specification":
+                self.warnings.error("C++ linkage specification (e.g. extern \"C\") is not supported yet.", ch)
+            elif t == "concept_definition":
+                self.warnings.error("C++ concepts are not supported yet in Flowgorithm.", ch)
+            elif t == "friend_declaration":
+                self.warnings.error("C++ 'friend' declarations are not supported yet in Flowgorithm.", ch)
+            elif t == "static_assert_declaration":
+                self.warnings.error("C++ 'static_assert' is not supported yet in Flowgorithm.", ch)
             elif t in ("class_specifier", "struct_specifier"):
                 self._extract_class(ch)
             elif t == "function_definition":
@@ -513,8 +586,75 @@ class CppAstExtractor:
                 body = ch.child_by_field_name("body")
                 if body is not None:
                     self._extract_top_level(body)
-            elif t in ("preproc_ifdef", "preproc_if"):
-                self._extract_top_level(ch)
+            elif t in ("preproc_ifdef", "preproc_if", "preproc_elif", "preproc_else"):
+                cond_node = ch.child_by_field_name("condition")
+                name_node = ch.child_by_field_name("name")
+                for sub in ch.named_children:
+                    if sub in (cond_node, name_node) or sub.type in ("preproc_arg", "identifier", "binary_expression", "unary_expression", "number_literal", "parenthesized_expression", "preproc_defined"):
+                        continue
+                    self._extract_top_level_single(sub)
+            elif t == "preproc_call":
+                continue
+            elif t == "ERROR":
+                continue
+            else:
+                self.warnings.error(f"Unsupported top-level C++ construct '{t}'.", ch)
+
+    def _extract_top_level_single(self, ch: Any) -> None:
+        t = ch.type
+        if t in ("preproc_include", "using_declaration", "alias_declaration", "type_definition", "empty_declaration", "preproc_call", "ERROR"):
+            return
+        if t == "comment":
+            cleaned = self._clean_comment(node_text(ch))
+            if cleaned:
+                self.unit.top_comments.append(cleaned)
+        elif t == "preproc_def":
+            nm = ch.child_by_field_name("name")
+            val = ch.child_by_field_name("value")
+            if nm is not None and val is not None:
+                vtxt = node_text(val).strip()
+                if vtxt:
+                    self.unit.macros[node_text(nm).strip()] = vtxt
+        elif t == "preproc_function_def":
+            nm = ch.child_by_field_name("name")
+            self.warnings.error(f"Function-like preprocessor macro '{node_text(nm)}' is not supported yet.", ch)
+        elif t == "template_declaration":
+            self.warnings.error("C++ templates ('template<...>') are not supported yet in Flowgorithm.", ch)
+        elif t == "union_specifier":
+            self.warnings.error("C++ 'union' types are not supported yet in Flowgorithm.", ch)
+        elif t == "enum_specifier":
+            self.warnings.error("C++ 'enum' types are not supported yet in Flowgorithm.", ch)
+        elif t in ("linkage_specification", "concept_definition", "friend_declaration", "static_assert_declaration"):
+            self.warnings.error(f"Unsupported top-level C++ construct '{t}'.", ch)
+        elif t in ("class_specifier", "struct_specifier"):
+            self._extract_class(ch)
+        elif t == "function_definition":
+            self._extract_function_def(ch, owner_class=None, access="public")
+        elif t == "declaration":
+            tp = ch.child_by_field_name("type")
+            if tp is not None and tp.type in ("class_specifier", "struct_specifier") and tp.child_by_field_name("body") is not None:
+                self._extract_class(tp)
+                extra = [
+                    c for c in ch.named_children
+                    if c != tp and c.type not in ("type_qualifier", "storage_class_specifier")
+                ]
+                if extra:
+                    self._extract_top_declaration(ch)
+            else:
+                self._extract_top_declaration(ch)
+        elif t == "namespace_definition":
+            body = ch.child_by_field_name("body")
+            if body is not None:
+                self._extract_top_level(body)
+        elif t in ("preproc_ifdef", "preproc_if", "preproc_elif", "preproc_else"):
+            cond_node = ch.child_by_field_name("condition")
+            name_node = ch.child_by_field_name("name")
+            for sub in ch.named_children:
+                if sub in (cond_node, name_node) or sub.type in ("preproc_arg", "identifier", "binary_expression", "unary_expression", "number_literal", "parenthesized_expression", "preproc_defined"):
+                    continue
+                self._extract_top_level_single(sub)
+        else:
+            self.warnings.error(f"Unsupported top-level C++ construct '{t}'.", ch)
 
     def _extract_top_declaration(self, decl_node: Any) -> None:
         raw_txt = node_text(decl_node)
@@ -549,8 +689,8 @@ class CppAstExtractor:
             if is_const and tspec.kind == "scalar" and val_node is not None:
                 self.unit.global_consts.append((qname, tspec, val_node))
             else:
-                self.warnings.warn(
-                    f"Global variable '{qname}' detected: Flowgorithm has no global variables.",
+                self.warnings.error(
+                    f"Mutable global variable '{qname}' is not supported yet (Flowgorithm has no global variables).",
                     decl_node,
                 )
                 if tspec.kind == "scalar" and val_node is not None:
@@ -574,10 +714,10 @@ class CppAstExtractor:
                         if bname not in cdef.base_classes:
                             cdef.base_classes.append(bname)
                     elif bch.type == "template_type":
-                        self.warnings.warn(f"Template base class '{node_text(bch)}' is not supported.", bch)
+                        self.warnings.error(f"Template base class '{node_text(bch)}' is not supported yet.", bch)
                 if len(cdef.base_classes) > 1:
-                    self.warnings.warn(
-                        f"Multiple inheritance on '{cname}' ({', '.join(cdef.base_classes)}) is limited to single inheritance from '{cdef.base_classes[0]}'.",
+                    self.warnings.error(
+                        f"Multiple inheritance on '{cname}' ({', '.join(cdef.base_classes)}) is not supported yet (single inheritance only).",
                         ch,
                     )
 
@@ -587,12 +727,20 @@ class CppAstExtractor:
                 spec = node_text(item).replace(":", "").strip().lower()
                 if spec in ("public", "private", "protected"):
                     current_access = spec
+            elif it == "comment":
+                continue
             elif it == "template_declaration":
-                self.warnings.warn(f"Template member in class '{cname}' is not supported.", item)
+                self.warnings.error(f"Template member in class '{cname}' is not supported yet.", item)
+            elif it in ("class_specifier", "struct_specifier", "enum_specifier", "union_specifier", "friend_declaration", "static_assert_declaration"):
+                self.warnings.error(f"Unsupported member construct '{it}' in class '{cname}'.", item)
             elif it == "function_definition":
                 self._extract_function_def(item, owner_class=cname, access=current_access, target_cdef=cdef)
             elif it == "field_declaration":
                 self._extract_field_decl(item, cdef, current_access)
+            elif it in ("alias_declaration", "type_definition", "using_declaration", "empty_declaration"):
+                continue
+            else:
+                self.warnings.error(f"Unsupported member construct '{it}' in class '{cname}'.", item)
 
         if cname not in self.unit.classes:
             self.unit.classes[cname] = cdef
@@ -600,10 +748,16 @@ class CppAstExtractor:
 
     def _extract_field_decl(self, fnode: Any, cdef: CppClassDef, access: str) -> None:
         if self._contains_type(fnode, "operator_name") or self._contains_type(fnode, "operator_cast"):
-            self.warnings.warn(f"Operator overloading in class '{cdef.name}' is not supported in Flowgorithm.", fnode)
+            self.warnings.error(f"Operator overloading in class '{cdef.name}' is not supported yet in Flowgorithm.", fnode)
             return
         if self._contains_type(fnode, "function_declarator"):
-            if "virtual" in node_text(fnode):
+            ftxt = node_text(fnode)
+            if "virtual" in ftxt and re.search(r"=\s*0\s*;", ftxt):
+                self.warnings.error(
+                    f"Pure virtual method in '{cdef.name}' is not supported yet in Flowgorithm.",
+                    fnode,
+                )
+            elif "virtual" in ftxt:
                 self.warnings.warn(
                     f"Virtual method declaration in '{cdef.name}' is not dynamically dispatched in Flowgorithm.",
                     fnode,
@@ -632,9 +786,9 @@ class CppAstExtractor:
             if not fname:
                 continue
             tspec = self.extract_type(type_node, d_target, is_const=is_const)
-            if tspec.kind in ("vector", "array"):
-                self.warnings.warn(
-                    f"Field '{cdef.name}::{fname}' is an array/vector: Flowgorithm supports only 1D arrays, so per-object array fields cannot be nested inside parallel arrays.",
+            if tspec.kind in ("vector", "array", "map"):
+                self.warnings.error(
+                    f"Field '{cdef.name}::{fname}' is a {tspec.kind}: Flowgorithm supports only 1D arrays, so per-object container fields cannot be nested inside parallel arrays.",
                     fnode,
                 )
                 continue
@@ -655,8 +809,8 @@ class CppAstExtractor:
         target_cdef: Optional[CppClassDef] = None,
     ) -> None:
         if self._contains_type(fn_node, "operator_name") or self._contains_type(fn_node, "operator_cast"):
-            self.warnings.warn(
-                f"Operator overloading ('{node_text(fn_node).splitlines()[0].strip()}') is not supported in Flowgorithm.",
+            self.warnings.error(
+                f"Operator overloading ('{node_text(fn_node).splitlines()[0].strip()}') is not supported yet in Flowgorithm.",
                 fn_node,
             )
             return
@@ -722,7 +876,7 @@ class CppAstExtractor:
                     ptspec = self.extract_type(pt_node, pd_node, is_const=p_const)
                     params.append(CppParamDef(name=pname or f"arg{len(params) + 1}", type_spec=ptspec, default_node=pdef_val))
                 elif p.type == "variadic_parameter":
-                    self.warnings.warn(f"Variadic parameter ('...') in '{raw_name}' is not supported.", p)
+                    self.warnings.error(f"Variadic parameter ('...') in '{raw_name}' is not supported yet.", p)
 
         fdef = CppFuncDef(
             cpp_name=raw_name,
@@ -795,7 +949,13 @@ class CppAstExtractor:
         for cname in self.unit.class_order:
             flatten(cname)
 
-    def extract_type(self, type_node: Any, declarator_node: Any = None, is_const: bool = False) -> CppTypeSpec:
+    def extract_type(
+        self,
+        type_node: Any,
+        declarator_node: Any = None,
+        is_const: bool = False,
+        allow_pair: bool = False,
+    ) -> CppTypeSpec:
         is_ref = self._contains_type(declarator_node, "reference_declarator")
         has_ptr = (
             self._contains_type(declarator_node, "pointer_declarator")
@@ -809,23 +969,24 @@ class CppAstExtractor:
             return CppTypeSpec(kind="auto", flow_type="Integer", is_ref=is_ref, is_const=is_const)
 
         if has_ptr:
-            if "char" in raw_t:
+            ptr_count = node_text(declarator_node).count("*") if declarator_node is not None else 1
+            if "char" in raw_t and ptr_count == 1:
                 self.warnings.warn(
                     f"C-string pointer '{raw_t}*' mapped to Flowgorithm String (pointer arithmetic is unsupported).",
                     declarator_node or type_node,
                 )
                 return CppTypeSpec(kind="scalar", flow_type="String", is_const=is_const)
-            self.warnings.warn(
-                f"Pointers ('{raw_t}*') are not supported in Flowgorithm; falling back to Integer placeholder.",
+            self.warnings.error(
+                f"Pointers ('{raw_t}{'*' * max(1, ptr_count)}') are not supported yet in Flowgorithm.",
                 declarator_node or type_node,
             )
 
-        base_spec = self._parse_base_type(type_node, is_ref=is_ref, is_const=is_const)
+        base_spec = self._parse_base_type(type_node, is_ref=is_ref, is_const=is_const, allow_pair=allow_pair)
         arr_decl = self._find_first_of_type(declarator_node, "array_declarator")
         if arr_decl is not None:
             if self._find_first_of_type(arr_decl.child_by_field_name("declarator"), "array_declarator") is not None:
-                self.warnings.warn(
-                    "Multi-dimensional arrays (e.g. a[M][N]) are not supported in Flowgorithm (1D arrays only).",
+                self.warnings.error(
+                    "Multi-dimensional arrays (e.g. a[M][N]) are not supported yet in Flowgorithm (1D arrays only).",
                     declarator_node,
                 )
             sz_node = arr_decl.child_by_field_name("size")
@@ -839,21 +1000,36 @@ class CppAstExtractor:
             )
         return base_spec
 
-    def _parse_base_type(self, tnode: Any, is_ref: bool = False, is_const: bool = False) -> CppTypeSpec:
+    def _parse_base_type(
+        self,
+        tnode: Any,
+        is_ref: bool = False,
+        is_const: bool = False,
+        allow_pair: bool = False,
+    ) -> CppTypeSpec:
         tt = tnode.type
         txt = node_text(tnode).strip()
         if tt == "qualified_identifier":
+            if (txt.endswith("::iterator") or txt.endswith("::const_iterator")) and ("map" in txt):
+                return CppTypeSpec(
+                    kind="map_iter",
+                    flow_type="Integer",
+                    is_ref=is_ref,
+                    is_const=is_const or txt.endswith("::const_iterator"),
+                )
             nm = tnode.child_by_field_name("name")
             if nm is not None and nm.type == "template_type":
-                return self._parse_template_type(nm, is_ref=is_ref, is_const=is_const)
+                return self._parse_template_type(nm, is_ref=is_ref, is_const=is_const, allow_pair=allow_pair)
             txt = self._strip_ns(txt)
         elif tt == "template_type":
-            return self._parse_template_type(tnode, is_ref=is_ref, is_const=is_const)
+            return self._parse_template_type(tnode, is_ref=is_ref, is_const=is_const, allow_pair=allow_pair)
 
         clean = self._strip_ns(txt)
         if clean in UNSUPPORTED_STL_CONTAINERS:
-            self.warnings.warn(
-                f"STL container 'std::{clean}' is not supported in Flowgorithm (only std::vector is supported).",
+            if allow_pair and clean == "pair":
+                return CppTypeSpec(kind="pair", flow_type="Integer", is_ref=is_ref, is_const=is_const)
+            self.warnings.error(
+                f"STL container 'std::{clean}' is not supported yet in Flowgorithm (supported: std::vector, std::map, std::unordered_map).",
                 tnode,
             )
             return CppTypeSpec(kind="scalar", flow_type="Integer", is_ref=is_ref, is_const=is_const)
@@ -869,24 +1045,31 @@ class CppAstExtractor:
             return CppTypeSpec(kind="scalar", flow_type="Real", is_ref=is_ref, is_const=is_const)
         return CppTypeSpec(kind="scalar", flow_type="Integer", is_ref=is_ref, is_const=is_const)
 
-    def _parse_template_type(self, tnode: Any, is_ref: bool = False, is_const: bool = False) -> CppTypeSpec:
+    def _extract_template_type_arg(self, arg_node: Any) -> CppTypeSpec:
+        if arg_node.type == "type_descriptor":
+            return self.extract_type(
+                arg_node.child_by_field_name("type"),
+                arg_node.child_by_field_name("declarator"),
+            )
+        return self.extract_type(arg_node, None)
+
+    def _parse_template_type(
+        self,
+        tnode: Any,
+        is_ref: bool = False,
+        is_const: bool = False,
+        allow_pair: bool = False,
+    ) -> CppTypeSpec:
         nm_node = tnode.child_by_field_name("name")
         tname = self._strip_ns(node_text(nm_node)) if nm_node is not None else self._strip_ns(node_text(tnode).split("<", 1)[0])
         if tname == "vector":
             args_node = tnode.child_by_field_name("arguments")
             elem_spec = CppTypeSpec(kind="scalar", flow_type="Integer")
             if args_node is not None and args_node.named_children:
-                first_arg = args_node.named_children[0]
-                if first_arg.type == "type_descriptor":
-                    elem_spec = self.extract_type(
-                        first_arg.child_by_field_name("type"),
-                        first_arg.child_by_field_name("declarator"),
-                    )
-                else:
-                    elem_spec = self.extract_type(first_arg, None)
-            if elem_spec.kind in ("vector", "array"):
-                self.warnings.warn(
-                    "Nested 2D std::vector<std::vector<...>> is not supported in Flowgorithm (1D arrays only).",
+                elem_spec = self._extract_template_type_arg(args_node.named_children[0])
+            if elem_spec.kind in ("vector", "array", "map"):
+                self.warnings.error(
+                    f"Nested container std::vector<{elem_spec.kind}> is not supported yet in Flowgorithm (1D arrays only).",
                     tnode,
                 )
                 elem_spec = CppTypeSpec(kind="scalar", flow_type="Integer")
@@ -898,13 +1081,60 @@ class CppAstExtractor:
                 is_const=is_const,
             )
 
+        if tname in ("map", "unordered_map"):
+            args_node = tnode.child_by_field_name("arguments")
+            type_args = list(args_node.named_children) if args_node is not None else []
+            if len(type_args) < 2:
+                self.warnings.error(
+                    f"Map type 'std::{tname}<...>' requires key and value type arguments.",
+                    tnode,
+                )
+                return CppTypeSpec(kind="scalar", flow_type="Integer", is_ref=is_ref, is_const=is_const)
+            key_spec = self._extract_template_type_arg(type_args[0])
+            val_spec = self._extract_template_type_arg(type_args[1])
+            if key_spec.kind in ("vector", "array", "map"):
+                self.warnings.error(
+                    f"Nested container key type ({key_spec.kind}) in std::{tname}<...> is not supported yet in Flowgorithm.",
+                    tnode,
+                )
+                key_spec = CppTypeSpec(kind="scalar", flow_type="Integer")
+            if val_spec.kind in ("vector", "array", "map"):
+                self.warnings.error(
+                    f"Nested container value type ({val_spec.kind}) in std::{tname}<...> is not supported yet in Flowgorithm.",
+                    tnode,
+                )
+                val_spec = CppTypeSpec(kind="scalar", flow_type="Integer")
+            return CppTypeSpec(
+                kind="map",
+                flow_type=val_spec.flow_type,
+                key_type=key_spec,
+                val_type=val_spec,
+                is_ordered_map=(tname == "map"),
+                is_ref=is_ref,
+                is_const=is_const,
+            )
+
+        if allow_pair and tname == "pair":
+            args_node = tnode.child_by_field_name("arguments")
+            type_args = list(args_node.named_children) if args_node is not None else []
+            k_spec = self._extract_template_type_arg(type_args[0]) if len(type_args) >= 1 else CppTypeSpec("scalar", "Integer")
+            v_spec = self._extract_template_type_arg(type_args[1]) if len(type_args) >= 2 else CppTypeSpec("scalar", "Integer")
+            return CppTypeSpec(
+                kind="pair",
+                flow_type=v_spec.flow_type,
+                key_type=k_spec,
+                val_type=v_spec,
+                is_ref=is_ref,
+                is_const=is_const,
+            )
+
         if tname in UNSUPPORTED_STL_CONTAINERS:
-            self.warnings.warn(
-                f"STL container 'std::{tname}<...>' is not supported in Flowgorithm (only std::vector is supported).",
+            self.warnings.error(
+                f"STL container 'std::{tname}<...>' is not supported yet in Flowgorithm (supported: std::vector, std::map, std::unordered_map).",
                 tnode,
             )
         else:
-            self.warnings.warn(f"Template type '{node_text(tnode)}' is not supported in Flowgorithm.", tnode)
+            self.warnings.error(f"Template type '{node_text(tnode)}' is not supported yet in Flowgorithm.", tnode)
         return CppTypeSpec(kind="scalar", flow_type="Integer", is_ref=is_ref, is_const=is_const)
 
     @staticmethod
@@ -966,6 +1196,8 @@ class VarBinding:
     size_var_name: str = ""
     size_is_ref_array: bool = False
     size_box_name: str = ""
+    val_array_name: str = ""
+    val_var_name: str = ""
 
 
 @dataclass
@@ -993,6 +1225,7 @@ class FunctionContext:
         self.ret_flag: Optional[str] = None
         self.loop_stack: List[LoopGuard] = []
         self.switch_break_stack: List[Optional[str]] = []
+        self.lambda_return_as_continue: bool = False
 
     def push_scope(self) -> None:
         self.lexical_scopes.append({})
@@ -1013,15 +1246,33 @@ class FunctionContext:
         tspec: CppTypeSpec,
         size_var: str = "",
         size_is_ref_array: bool = False,
+        val_array_name: str = "",
     ) -> VarBinding:
         self.ident_scope.used_lower.add(flow_name.lower())
-        self.declared_vars[flow_name.lower()] = (tspec.flow_type, tspec.kind in ("array", "vector"))
-        self.canonical_name[flow_name.lower()] = flow_name
+        if tspec.kind == "map":
+            key_ft = tspec.key_type.flow_type if tspec.key_type else "Integer"
+            val_ft = tspec.val_type.flow_type if tspec.val_type else "Integer"
+            self.declared_vars[flow_name.lower()] = (key_ft, True)
+            self.canonical_name[flow_name.lower()] = flow_name
+            if val_array_name:
+                self.ident_scope.used_lower.add(val_array_name.lower())
+                self.declared_vars[val_array_name.lower()] = (val_ft, True)
+                self.canonical_name[val_array_name.lower()] = val_array_name
+        else:
+            self.declared_vars[flow_name.lower()] = (tspec.flow_type, tspec.kind in ("array", "vector"))
+            self.canonical_name[flow_name.lower()] = flow_name
         if size_var:
             self.ident_scope.used_lower.add(size_var.lower())
             self.declared_vars[size_var.lower()] = ("Integer", size_is_ref_array)
             self.canonical_name[size_var.lower()] = size_var
-        binding = VarBinding(cpp_name, flow_name, tspec, size_var, size_is_ref_array)
+        binding = VarBinding(
+            cpp_name,
+            flow_name,
+            tspec,
+            size_var,
+            size_is_ref_array,
+            val_array_name=val_array_name,
+        )
         self.lexical_scopes[0][cpp_name] = binding
         return binding
 
@@ -1094,16 +1345,18 @@ class CppToFlowgorithmMapper:
     def __init__(
         self,
         unit: ExtractedCppUnit,
-        warnings: WarningCollector,
+        warnings: DiagnosticCollector,
         program_name: str = "ConvertedProgram",
         max_objects: int = 128,
         vector_capacity: int = 128,
+        map_capacity: int = 128,
     ) -> None:
         self.unit = unit
         self.warnings = warnings
         self.program_name = program_name
         self.max_objects = max_objects
         self.vector_capacity = vector_capacity
+        self.map_capacity = map_capacity
 
         self.fn_name_scope = IdentifierScope()
         self.all_fn_names_lower: Set[str] = {"main"}
@@ -1111,6 +1364,27 @@ class CppToFlowgorithmMapper:
         self.need_pop_helper: bool = False
         self.push_helper_names: Dict[str, str] = {}
         self.pop_helper_name: str = ""
+
+        self.needed_map_find: Set[str] = set()
+        self.needed_map_find_iter: Set[str] = set()
+        self.needed_map_count: Set[str] = set()
+        self.needed_map_get: Set[Tuple[str, str]] = set()
+        self.needed_map_set: Set[Tuple[str, str]] = set()
+        self.needed_map_set_ord: Set[Tuple[str, str]] = set()
+        self.needed_map_erase: Set[Tuple[str, str]] = set()
+        self.needed_map_erase_at: Set[Tuple[str, str]] = set()
+        self.need_str_set_char: bool = False
+
+        self.map_find_names: Dict[str, str] = {}
+        self.map_find_iter_names: Dict[str, str] = {}
+        self.map_count_names: Dict[str, str] = {}
+        self.map_get_names: Dict[Tuple[str, str], str] = {}
+        self.map_set_names: Dict[Tuple[str, str], str] = {}
+        self.map_set_ord_names: Dict[Tuple[str, str], str] = {}
+        self.map_erase_names: Dict[Tuple[str, str], str] = {}
+        self.map_erase_at_names: Dict[Tuple[str, str], str] = {}
+        self.str_set_char_name: str = ""
+
         self.const_expr_map: Dict[str, Tuple[str, str]] = {}
 
     def build_program(self) -> FprgProgram:
@@ -1141,16 +1415,66 @@ class CppToFlowgorithmMapper:
             functions.append(self._build_vec_push_helper(ftype))
         if self.need_pop_helper:
             functions.append(self._build_vec_pop_helper())
+        for kt in sorted(self.needed_map_find):
+            functions.append(self._build_map_find_helper(kt))
+        for kt in sorted(self.needed_map_find_iter):
+            functions.append(self._build_map_find_iter_helper(kt))
+        for kt in sorted(self.needed_map_count):
+            functions.append(self._build_map_count_helper(kt))
+        for kt, vt in sorted(self.needed_map_get):
+            functions.append(self._build_map_get_helper(kt, vt))
+        for kt, vt in sorted(self.needed_map_set):
+            functions.append(self._build_map_set_helper(kt, vt, ordered=False))
+        for kt, vt in sorted(self.needed_map_set_ord):
+            functions.append(self._build_map_set_helper(kt, vt, ordered=True))
+        for kt, vt in sorted(self.needed_map_erase):
+            functions.append(self._build_map_erase_helper(kt, vt))
+        for kt, vt in sorted(self.needed_map_erase_at):
+            functions.append(self._build_map_erase_at_helper(kt, vt))
+        if self.need_str_set_char:
+            functions.append(self._build_str_set_char_helper())
 
         return FprgProgram(name=self.program_name, functions=functions)
 
     def _assign_global_names(self) -> None:
-        for ft in ("Integer", "Real", "String", "Boolean"):
+        all_ftypes = ("Integer", "Real", "String", "Boolean")
+        for ft in all_ftypes:
             hname = self.fn_name_scope.allocate(f"vecPushBack{ft}", reserved_suffix="Fn")
             self.push_helper_names[ft] = hname
             self.all_fn_names_lower.add(hname.lower())
         self.pop_helper_name = self.fn_name_scope.allocate("vecPopBack", reserved_suffix="Fn")
         self.all_fn_names_lower.add(self.pop_helper_name.lower())
+
+        for kt in all_ftypes:
+            nm = self.fn_name_scope.allocate(f"mapFind{kt}", reserved_suffix="Fn")
+            self.map_find_names[kt] = nm
+            self.all_fn_names_lower.add(nm.lower())
+            nm_it = self.fn_name_scope.allocate(f"mapFindIter{kt}", reserved_suffix="Fn")
+            self.map_find_iter_names[kt] = nm_it
+            self.all_fn_names_lower.add(nm_it.lower())
+            nm_c = self.fn_name_scope.allocate(f"mapCount{kt}", reserved_suffix="Fn")
+            self.map_count_names[kt] = nm_c
+            self.all_fn_names_lower.add(nm_c.lower())
+            for vt in all_ftypes:
+                nm_g = self.fn_name_scope.allocate(f"mapGet{kt}{vt}", reserved_suffix="Fn")
+                self.map_get_names[(kt, vt)] = nm_g
+                self.all_fn_names_lower.add(nm_g.lower())
+                nm_s = self.fn_name_scope.allocate(f"mapSet{kt}{vt}", reserved_suffix="Fn")
+                self.map_set_names[(kt, vt)] = nm_s
+                self.all_fn_names_lower.add(nm_s.lower())
+                if kt != "Boolean":
+                    nm_so = self.fn_name_scope.allocate(f"mapSetOrd{kt}{vt}", reserved_suffix="Fn")
+                    self.map_set_ord_names[(kt, vt)] = nm_so
+                    self.all_fn_names_lower.add(nm_so.lower())
+                nm_e = self.fn_name_scope.allocate(f"mapErase{kt}{vt}", reserved_suffix="Fn")
+                self.map_erase_names[(kt, vt)] = nm_e
+                self.all_fn_names_lower.add(nm_e.lower())
+                nm_ea = self.fn_name_scope.allocate(f"mapEraseAt{kt}{vt}", reserved_suffix="Fn")
+                self.map_erase_at_names[(kt, vt)] = nm_ea
+                self.all_fn_names_lower.add(nm_ea.lower())
+
+        self.str_set_char_name = self.fn_name_scope.allocate("strSetChar", reserved_suffix="Fn")
+        self.all_fn_names_lower.add(self.str_set_char_name.lower())
 
         for cname in self.unit.class_order:
             cdef = self.unit.classes[cname]
@@ -1207,11 +1531,19 @@ class CppToFlowgorithmMapper:
                 used_cls.add(fn.return_type.class_name)
             if fn.return_type.elem_type and fn.return_type.elem_type.class_name:
                 used_cls.add(fn.return_type.elem_type.class_name)
+            if fn.return_type.key_type and fn.return_type.key_type.class_name:
+                used_cls.add(fn.return_type.key_type.class_name)
+            if fn.return_type.val_type and fn.return_type.val_type.class_name:
+                used_cls.add(fn.return_type.val_type.class_name)
             for p in fn.params:
                 if p.type_spec.class_name:
                     used_cls.add(p.type_spec.class_name)
                 if p.type_spec.elem_type and p.type_spec.elem_type.class_name:
                     used_cls.add(p.type_spec.elem_type.class_name)
+                if p.type_spec.key_type and p.type_spec.key_type.class_name:
+                    used_cls.add(p.type_spec.key_type.class_name)
+                if p.type_spec.val_type and p.type_spec.val_type.class_name:
+                    used_cls.add(p.type_spec.val_type.class_name)
 
             def scan(n: Any, in_init_list: bool = False) -> None:
                 if n is None:
@@ -1415,9 +1747,9 @@ class CppToFlowgorithmMapper:
 
         body: List[FprgStmt] = []
         ret_flow_type = fn.return_type.flow_type if fn.return_type.kind != "void" else "None"
-        if fn.return_type.kind in ("vector", "array"):
-            self.warnings.warn(
-                f"Function '{fn.cpp_name}' returns an array/vector, which Flowgorithm forbids; pass std::vector by reference instead.",
+        if fn.return_type.kind in ("vector", "array", "map"):
+            self.warnings.error(
+                f"Function '{fn.cpp_name}' returns a {fn.return_type.kind}, which Flowgorithm forbids; pass it by reference instead.",
                 fn.body_node,
             )
             ret_flow_type = "None"
@@ -1443,6 +1775,25 @@ class CppToFlowgorithmMapper:
         )
 
     def _bind_cpp_param(self, p: CppParamDef, ctx: FunctionContext, fprg_params: List[FprgParam]) -> None:
+        if p.type_spec.kind == "map":
+            mutable_ref = (p.type_spec.is_ref and not p.type_spec.is_const)
+            key_ft = p.type_spec.key_type.flow_type if p.type_spec.key_type else "Integer"
+            val_ft = p.type_spec.val_type.flow_type if p.type_spec.val_type else "Integer"
+            keys_name = ctx.ident_scope.allocate(f"{p.name}Keys")
+            vals_name = ctx.ident_scope.allocate(f"{p.name}Vals")
+            sz_name = ctx.ident_scope.allocate(f"{p.name}Size")
+            fprg_params.append(FprgParam(name=keys_name, param_type=key_ft, is_array=True))
+            fprg_params.append(FprgParam(name=vals_name, param_type=val_ft, is_array=True))
+            fprg_params.append(FprgParam(name=sz_name, param_type="Integer", is_array=mutable_ref))
+            ctx.register_param(
+                p.name,
+                keys_name,
+                p.type_spec,
+                size_var=sz_name,
+                size_is_ref_array=mutable_ref,
+                val_array_name=vals_name,
+            )
+            return
         pname = ctx.ident_scope.allocate(p.name)
         if p.type_spec.kind == "vector":
             mutable_ref = (p.type_spec.is_ref and not p.type_spec.is_const)
@@ -1523,20 +1874,41 @@ class CppToFlowgorithmMapper:
             if ctx.loop_stack and ctx.loop_stack[-1].continue_flag:
                 out.append(FprgAssign(variable=ctx.loop_stack[-1].continue_flag, expression="true"))
         elif nt in ("try_statement", "throw_statement"):
-            self.warnings.warn("C++ exceptions ('try'/'catch'/'throw') are not supported in Flowgorithm.", node)
+            self.warnings.error("C++ exceptions ('try'/'catch'/'throw') are not supported yet in Flowgorithm.", node)
             out.append(FprgComment(text="UNSUPPORTED: C++ exception handling"))
         elif nt == "goto_statement":
-            self.warnings.warn("C++ 'goto' is not supported in structured Flowgorithm flowcharts.", node)
+            self.warnings.error("C++ 'goto' is not supported yet in structured Flowgorithm flowcharts.", node)
             out.append(FprgComment(text="UNSUPPORTED: goto statement"))
-        elif nt in ("using_declaration", "alias_declaration", "type_definition"):
+        elif nt in ("labeled_statement", "co_return_statement", "co_yield_statement", "gnu_asm_expression", "asm_statement", "static_assert_declaration", "enum_specifier", "union_specifier", "class_specifier", "struct_specifier"):
+            self.warnings.error(f"C++ statement '{nt}' is not supported yet in Flowgorithm.", node)
+            out.append(FprgComment(text=f"UNSUPPORTED: {nt}"))
+        elif nt in ("using_declaration", "alias_declaration", "type_definition", "empty_declaration"):
             return
-        else:
+        elif nt in (
+            "assignment_expression", "update_expression", "call_expression",
+            "binary_expression", "unary_expression", "comma_expression",
+            "conditional_expression", "parenthesized_expression", "identifier",
+            "field_expression", "subscript_expression", "pointer_expression",
+            "new_expression", "delete_expression", "lambda_expression", "cast_expression",
+        ):
             self._lower_expr_stmt(node, ctx, out)
+        else:
+            self.warnings.error(f"Unsupported C++ statement '{nt}'.", node)
+            out.append(FprgComment(text=f"UNSUPPORTED: {nt}"))
 
     def _lower_local_declaration(self, decl_node: Any, ctx: FunctionContext, out: List[FprgStmt]) -> None:
         extractor = CppAstExtractor(self.warnings)
         extractor.known_classes = set(self.unit.classes.keys())
         is_const = any(c.type == "type_qualifier" and "const" in node_text(c) for c in decl_node.named_children)
+        is_static = any(
+            c.type == "storage_class_specifier" and node_text(c).strip() == "static"
+            for c in decl_node.named_children
+        )
+        if is_static:
+            self.warnings.error(
+                "Function-local 'static' variables are not supported yet in Flowgorithm.",
+                decl_node,
+            )
         type_node = decl_node.child_by_field_name("type")
 
         declarators = [
@@ -1551,16 +1923,49 @@ class CppToFlowgorithmMapper:
         for d in declarators:
             target = d.child_by_field_name("declarator") if d.type == "init_declarator" else d
             val_node = d.child_by_field_name("value") if d.type == "init_declarator" else None
+            if target is not None and (
+                target.type == "structured_binding_declarator"
+                or extractor._contains_type(target, "structured_binding_declarator")
+            ):
+                self.warnings.error(
+                    "Structured binding declarations outside range-based for loops are not supported yet.",
+                    d,
+                )
+                continue
             cpp_name = extractor._extract_declarator_name(target)
             if not cpp_name:
                 continue
             tspec = extractor.extract_type(type_node, target, is_const=is_const)
 
-            if tspec.kind == "auto" and val_node is not None:
-                _, inferred = self._lower_expr(val_node, ctx, [])
-                tspec = inferred
+            pre_inferred_expr: Optional[str] = None
+            if (tspec.kind == "auto" or (tspec.kind == "map_iter" and tspec.iter_target is None)) and val_node is not None:
+                if val_node.type == "identifier":
+                    src_b = ctx.lookup(node_text(val_node).strip())
+                    if src_b is not None and src_b.type_spec.kind in ("map", "vector"):
+                        tspec = CppTypeSpec(
+                            kind=src_b.type_spec.kind,
+                            flow_type=src_b.type_spec.flow_type,
+                            elem_type=src_b.type_spec.elem_type,
+                            key_type=src_b.type_spec.key_type,
+                            val_type=src_b.type_spec.val_type,
+                            is_ordered_map=src_b.type_spec.is_ordered_map,
+                            is_ref=tspec.is_ref,
+                            is_const=tspec.is_const,
+                        )
+                    else:
+                        probe_pre: List[FprgStmt] = []
+                        pre_inferred_expr, inferred = self._lower_expr(val_node, ctx, probe_pre)
+                        out.extend(probe_pre)
+                        tspec = inferred
+                else:
+                    probe_pre = []
+                    pre_inferred_expr, inferred = self._lower_expr(val_node, ctx, probe_pre)
+                    out.extend(probe_pre)
+                    tspec = inferred
 
-            if tspec.kind == "vector":
+            if tspec.kind == "map":
+                self._declare_map_var(cpp_name, tspec, val_node, ctx, out)
+            elif tspec.kind == "vector":
                 self._declare_vector_var(cpp_name, tspec, val_node, ctx, out)
             elif tspec.kind == "array":
                 sz_str = str(self.vector_capacity)
@@ -1577,14 +1982,123 @@ class CppToFlowgorithmMapper:
             elif tspec.kind == "class" and tspec.class_name in self.unit.classes:
                 flow_nm = ctx.declare_local(cpp_name, tspec, out, is_array=False)
                 ctx.lexical_scopes[-1][cpp_name] = VarBinding(cpp_name, flow_nm, tspec)
-                init_expr = self._resolve_object_init(tspec.class_name, val_node, ctx, out)
+                if pre_inferred_expr is not None:
+                    init_expr = pre_inferred_expr
+                else:
+                    init_expr = self._resolve_object_init(tspec.class_name, val_node, ctx, out)
                 out.append(FprgAssign(variable=flow_nm, expression=init_expr))
             else:
                 flow_nm = ctx.declare_local(cpp_name, tspec, out, is_array=False, reuse_if_compatible=True)
                 ctx.lexical_scopes[-1][cpp_name] = VarBinding(cpp_name, flow_nm, tspec)
-                if val_node is not None:
+                if pre_inferred_expr is not None:
+                    out.append(FprgAssign(variable=flow_nm, expression=pre_inferred_expr))
+                elif val_node is not None:
                     v_str, _ = self._lower_init_value(val_node, tspec, ctx, out)
                     out.append(FprgAssign(variable=flow_nm, expression=v_str))
+
+    def _get_map_set_helper(self, kt: str, vt: str, ordered: bool) -> str:
+        if ordered and kt != "Boolean":
+            self.needed_map_set_ord.add((kt, vt))
+            return self.map_set_ord_names[(kt, vt)]
+        self.needed_map_set.add((kt, vt))
+        return self.map_set_names[(kt, vt)]
+
+    def _extract_pair_exprs(
+        self,
+        pair_node: Any,
+        ctx: FunctionContext,
+        out: List[FprgStmt],
+    ) -> Optional[Tuple[str, str]]:
+        if pair_node is None:
+            return None
+        if pair_node.type in ("initializer_list", "argument_list") and len(pair_node.named_children) >= 2:
+            k_expr, _ = self._lower_expr(pair_node.named_children[0], ctx, out)
+            v_expr, _ = self._lower_expr(pair_node.named_children[1], ctx, out)
+            return k_expr, v_expr
+        if pair_node.type == "call_expression":
+            fn_txt = node_text(pair_node.child_by_field_name("function")).strip()
+            fn_base = fn_txt.split("<", 1)[0].split("::")[-1].strip()
+            args_n = pair_node.child_by_field_name("arguments")
+            if fn_base in ("make_pair", "pair") and args_n is not None and len(args_n.named_children) >= 2:
+                k_expr, _ = self._lower_expr(args_n.named_children[0], ctx, out)
+                v_expr, _ = self._lower_expr(args_n.named_children[1], ctx, out)
+                return k_expr, v_expr
+        return None
+
+    def _declare_map_var(
+        self,
+        cpp_name: str,
+        tspec: CppTypeSpec,
+        val_node: Any,
+        ctx: FunctionContext,
+        out: List[FprgStmt],
+    ) -> None:
+        key_spec = tspec.key_type or CppTypeSpec("scalar", "Integer")
+        val_spec = tspec.val_type or CppTypeSpec("scalar", "Integer")
+        kt = key_spec.flow_type
+        vt = val_spec.flow_type
+
+        init_pairs: List[Any] = []
+        copy_src: Optional[VarBinding] = None
+        cap_expr = str(self.map_capacity)
+
+        if val_node is not None:
+            if val_node.type == "initializer_list":
+                init_pairs = list(val_node.named_children)
+                cap_expr = str(max(self.map_capacity, len(init_pairs) * 2))
+            elif val_node.type == "argument_list" and len(val_node.named_children) == 1:
+                arg0 = val_node.named_children[0]
+                if arg0.type == "initializer_list":
+                    init_pairs = list(arg0.named_children)
+                    cap_expr = str(max(self.map_capacity, len(init_pairs) * 2))
+                elif arg0.type == "identifier":
+                    sb = ctx.lookup(node_text(arg0).strip())
+                    if sb is not None and sb.type_spec.kind == "map":
+                        copy_src = sb
+            elif val_node.type == "identifier":
+                sb = ctx.lookup(node_text(val_node).strip())
+                if sb is not None and sb.type_spec.kind == "map":
+                    copy_src = sb
+
+        keys_nm = ctx.declare_local(f"{cpp_name}Keys", key_spec, out, is_array=True, size_expr=cap_expr)
+        vals_nm = ctx.declare_local(f"{cpp_name}Vals", val_spec, out, is_array=True, size_expr=cap_expr)
+        sz_nm = ctx.declare_temp(f"{keys_nm}Size", "Integer", out)
+        ctx.lexical_scopes[-1][cpp_name] = VarBinding(
+            cpp_name,
+            keys_nm,
+            tspec,
+            size_var_name=sz_nm,
+            val_array_name=vals_nm,
+        )
+
+        if copy_src is not None:
+            src_sz = f"{copy_src.size_var_name}[0]" if copy_src.size_is_ref_array else copy_src.size_var_name
+            out.append(FprgAssign(variable=sz_nm, expression=src_sz))
+            kvar = ctx.declare_temp("mapCopyIdx", "Integer", out)
+            out.append(FprgFor(
+                variable=kvar,
+                start="0",
+                end=f"{sz_nm} - 1",
+                direction="inc",
+                step="1",
+                body=[
+                    FprgAssign(variable=f"{keys_nm}[{kvar}]", expression=f"{copy_src.flow_name}[{kvar}]"),
+                    FprgAssign(variable=f"{vals_nm}[{kvar}]", expression=f"{copy_src.val_array_name}[{kvar}]"),
+                ],
+            ))
+        else:
+            out.append(FprgAssign(variable=sz_nm, expression="0"))
+            set_fn = self._get_map_set_helper(kt, vt, tspec.is_ordered_map)
+            for pnode in init_pairs:
+                kv = self._extract_pair_exprs(pnode, ctx, out)
+                if kv is None:
+                    self.warnings.error(f"Unsupported map initializer entry '{node_text(pnode).strip()}'.", pnode)
+                    continue
+                k_expr, v_expr = kv
+                out.append(FprgAssign(
+                    variable=sz_nm,
+                    expression=f"{set_fn}({keys_nm}, {vals_nm}, {sz_nm}, {k_expr}, {v_expr})",
+                ))
 
     def _declare_vector_var(
         self,
@@ -1670,11 +2184,21 @@ class CppToFlowgorithmMapper:
                     self._lower_local_declaration(val, ctx, out)
                     nm = CppAstExtractor(self.warnings)._extract_declarator_name(val.named_children[-1])
                     b = ctx.lookup(nm)
-                    return (b.flow_name, b.type_spec) if b else ("true", CppTypeSpec("scalar", "Boolean"))
-                return self._lower_expr(val, ctx, out)
-            if cond_node.named_children:
-                return self._lower_expr(cond_node.named_children[-1], ctx, out)
-        return self._lower_expr(cond_node, ctx, out)
+                    if b:
+                        cond_s, cond_t = b.flow_name, b.type_spec
+                    else:
+                        return "true", CppTypeSpec("scalar", "Boolean")
+                else:
+                    cond_s, cond_t = self._lower_expr(val, ctx, out)
+            elif cond_node.named_children:
+                cond_s, cond_t = self._lower_expr(cond_node.named_children[-1], ctx, out)
+            else:
+                return "true", CppTypeSpec("scalar", "Boolean")
+        else:
+            cond_s, cond_t = self._lower_expr(cond_node, ctx, out)
+        if cond_t.kind == "scalar" and cond_t.flow_type == "Integer":
+            return f"({cond_s}) <> 0", CppTypeSpec("scalar", "Boolean")
+        return cond_s, cond_t
 
     def _lower_if(self, node: Any, ctx: FunctionContext, out: List[FprgStmt], is_tail_stmt: bool = False) -> None:
         ctx.push_scope()
@@ -1944,8 +2468,82 @@ class CppToFlowgorithmMapper:
 
         return FprgFor(variable=loop_flow_var, start=start_expr, end=end_expr, direction=direction, step=step_expr, body=f_body)
 
+    def _emit_indexed_loop(
+        self,
+        body_node: Any,
+        ctx: FunctionContext,
+        out: List[FprgStmt],
+        idx_var: str,
+        end_expr: str,
+        per_iter_assigns: List[FprgStmt],
+        write_back_stmts: List[FprgStmt],
+        treat_return_as_continue: bool = False,
+    ) -> None:
+        has_brk, has_cnt, has_ret = self._scan_loop_jumps(
+            body_node, treat_return_as_continue=treat_return_as_continue
+        )
+        prev_lam_ret = ctx.lambda_return_as_continue
+        ctx.lambda_return_as_continue = treat_return_as_continue
+        try:
+            if not (has_brk or has_cnt or has_ret):
+                loop_body: List[FprgStmt] = list(per_iter_assigns)
+                if body_node is not None:
+                    if body_node.type == "compound_statement":
+                        self._lower_block_children(body_node.named_children, ctx, loop_body, is_tail_of_func=False)
+                    else:
+                        self._lower_stmt(body_node, ctx, loop_body, is_tail_stmt=False)
+                loop_body.extend(write_back_stmts)
+                out.append(FprgFor(variable=idx_var, start="0", end=end_expr, direction="inc", step="1", body=loop_body))
+            else:
+                out.append(FprgAssign(variable=idx_var, expression="0"))
+                lg = LoopGuard()
+                if has_brk:
+                    lg.break_flag = ctx.declare_temp("brkFlag", "Boolean", out)
+                    out.append(FprgAssign(variable=lg.break_flag, expression="false"))
+                if has_cnt:
+                    lg.continue_flag = ctx.declare_temp("cntFlag", "Boolean", out)
+                guards = [f"({idx_var} <= ({end_expr}))"]
+                if lg.break_flag:
+                    guards.append(f"NOT {lg.break_flag}")
+                if has_ret and ctx.ret_flag:
+                    guards.append(f"NOT {ctx.ret_flag}")
+                w_body: List[FprgStmt] = []
+                if lg.continue_flag:
+                    w_body.append(FprgAssign(variable=lg.continue_flag, expression="false"))
+                w_body.extend(per_iter_assigns)
+                ctx.loop_stack.append(lg)
+                if body_node is not None:
+                    if body_node.type == "compound_statement":
+                        self._lower_block_children(body_node.named_children, ctx, w_body, is_tail_of_func=False)
+                    else:
+                        self._lower_stmt(body_node, ctx, w_body, is_tail_stmt=False)
+                ctx.loop_stack.pop()
+                if write_back_stmts:
+                    wb_guards: List[str] = []
+                    if lg.break_flag:
+                        wb_guards.append(f"NOT {lg.break_flag}")
+                    if has_ret and ctx.ret_flag:
+                        wb_guards.append(f"NOT {ctx.ret_flag}")
+                    if wb_guards:
+                        w_body.append(FprgIf(expression=" AND ".join(wb_guards), then_branch=list(write_back_stmts), else_branch=[]))
+                    else:
+                        w_body.extend(write_back_stmts)
+                upd_g = ([f"NOT {lg.break_flag}"] if lg.break_flag else []) + ([f"NOT {ctx.ret_flag}"] if (has_ret and ctx.ret_flag) else [])
+                inc_st = [FprgAssign(variable=idx_var, expression=f"{idx_var} + 1")]
+                if upd_g:
+                    w_body.append(FprgIf(expression=" AND ".join(upd_g), then_branch=inc_st, else_branch=[]))
+                else:
+                    w_body.extend(inc_st)
+                out.append(FprgWhile(expression=" AND ".join(guards), body=w_body))
+        finally:
+            ctx.lambda_return_as_continue = prev_lam_ret
+
     def _lower_range_for(self, node: Any, ctx: FunctionContext, out: List[FprgStmt]) -> None:
         ctx.push_scope()
+        init_node = node.child_by_field_name("initializer")
+        if init_node is not None:
+            self._lower_stmt(init_node, ctx, out)
+
         type_node = node.child_by_field_name("type")
         decl_node = node.child_by_field_name("declarator")
         right_node = node.child_by_field_name("right")
@@ -1954,83 +2552,391 @@ class CppToFlowgorithmMapper:
         extractor = CppAstExtractor(self.warnings)
         extractor.known_classes = set(self.unit.classes.keys())
         is_const = any(c.type == "type_qualifier" and "const" in node_text(c) for c in node.named_children)
-        elem_cpp_name = extractor._extract_declarator_name(decl_node)
-        decl_spec = extractor.extract_type(type_node, decl_node, is_const=is_const)
+        is_ref = extractor._contains_type(decl_node, "reference_declarator")
 
-        r_name = node_text(right_node).strip()
-        r_bind = ctx.lookup(r_name)
-        if r_bind is None or r_bind.type_spec.kind not in ("vector", "array"):
-            self.warnings.warn(f"Range-based for container '{r_name}' is not a known vector or 1D array.", node)
+        # Resolve the range target BEFORE extracting declarator type so map pair
+        # declarations like `for (const std::pair<const K, V>& p : mp)` do not error.
+        target_kind = ""
+        r_bind: Optional[VarBinding] = None
+        str_var = ""
+        str_write_back_target: Optional[str] = None
+        init_list_arr = ""
+        init_list_elem_spec: Optional[CppTypeSpec] = None
+        end_expr = ""
+
+        if right_node is not None and right_node.type == "initializer_list":
+            elems = list(right_node.named_children)
+            if not elems:
+                ctx.pop_scope()
+                return
+            first_expr, first_spec = self._lower_expr(elems[0], ctx, out)
+            init_list_elem_spec = first_spec
+            init_list_arr = ctx.declare_temp("rangeArr", first_spec.flow_type, out, is_array=True, size_expr=str(len(elems)))
+            out.append(FprgAssign(variable=f"{init_list_arr}[0]", expression=first_expr))
+            for i_idx, el_n in enumerate(elems[1:], start=1):
+                el_e, _ = self._lower_expr(el_n, ctx, out)
+                out.append(FprgAssign(variable=f"{init_list_arr}[{i_idx}]", expression=el_e))
+            end_expr = str(len(elems) - 1)
+            target_kind = "init_list"
+        elif right_node is not None:
+            r_name = node_text(right_node).strip()
+            r_bind = ctx.lookup(r_name) if right_node.type == "identifier" else None
+            if r_bind is not None and r_bind.type_spec.kind == "vector":
+                sz_expr = f"{r_bind.size_var_name}[0]" if r_bind.size_is_ref_array else r_bind.size_var_name
+                end_expr = f"{sz_expr} - 1"
+                target_kind = "vector"
+            elif r_bind is not None and r_bind.type_spec.kind == "array":
+                end_expr = f"Size({r_bind.flow_name}) - 1"
+                target_kind = "array"
+            elif r_bind is not None and r_bind.type_spec.kind == "map":
+                sz_expr = f"{r_bind.size_var_name}[0]" if r_bind.size_is_ref_array else r_bind.size_var_name
+                end_expr = f"{sz_expr} - 1"
+                target_kind = "map"
+            elif r_bind is not None and r_bind.type_spec.kind == "scalar" and r_bind.type_spec.flow_type == "String":
+                str_var = r_bind.flow_name
+                str_write_back_target = r_bind.flow_name
+                end_expr = f"Len({str_var}) - 1"
+                target_kind = "string"
+            else:
+                r_expr, r_spec = self._lower_expr(right_node, ctx, out)
+                if r_spec.kind == "scalar" and r_spec.flow_type == "String":
+                    if right_node.type == "identifier" or right_node.type == "field_expression":
+                        str_var = r_expr
+                        str_write_back_target = r_expr
+                    else:
+                        str_var = ctx.declare_temp("rangeStr", "String", out)
+                        out.append(FprgAssign(variable=str_var, expression=r_expr))
+                    end_expr = f"Len({str_var}) - 1"
+                    target_kind = "string"
+
+        if not target_kind:
+            self.warnings.error(
+                f"Range-based for container '{node_text(right_node).strip()}' is not supported yet.",
+                node,
+            )
             ctx.pop_scope()
             return
 
-        base_elem = r_bind.type_spec.elem_type or CppTypeSpec("scalar", r_bind.type_spec.flow_type)
-        elem_spec = CppTypeSpec(
-            kind=base_elem.kind,
-            flow_type=base_elem.flow_type,
-            elem_type=base_elem.elem_type,
-            class_name=base_elem.class_name,
-            is_ref=decl_spec.is_ref,
-            is_const=is_const,
-        )
-        write_back = (decl_spec.is_ref and not is_const and elem_spec.kind == "scalar")
+        idx_var = ctx.declare_temp("idx", "Integer", out)
+        per_iter: List[FprgStmt] = []
+        write_back_stmts: List[FprgStmt] = []
 
-        if r_bind.type_spec.kind == "vector":
-            sz_expr = f"{r_bind.size_var_name}[0]" if r_bind.size_is_ref_array else r_bind.size_var_name
-            end_expr = f"{sz_expr} - 1"
+        if target_kind == "map" and r_bind is not None:
+            key_spec = r_bind.type_spec.key_type or CppTypeSpec("scalar", "Integer")
+            val_spec = r_bind.type_spec.val_type or CppTypeSpec("scalar", "Integer")
+            sb_node = decl_node
+            if sb_node is not None and sb_node.type == "reference_declarator":
+                sb_node = next((c for c in sb_node.named_children if c.type == "structured_binding_declarator"), None)
+            elif sb_node is not None and sb_node.type != "structured_binding_declarator":
+                sb_node = extractor._find_first_of_type(sb_node, "structured_binding_declarator")
+
+            if sb_node is not None:
+                id_nodes = [c for c in sb_node.named_children if c.type == "identifier"]
+                if len(id_nodes) != 2:
+                    self.warnings.error(
+                        f"Map structured binding requires exactly 2 identifiers, got {len(id_nodes)}.",
+                        sb_node,
+                    )
+                    ctx.pop_scope()
+                    return
+                k_cpp = node_text(id_nodes[0]).strip()
+                v_cpp = node_text(id_nodes[1]).strip()
+                k_flow = ctx.declare_local(k_cpp, key_spec, out, reuse_if_compatible=True)
+                v_flow = ctx.declare_local(v_cpp, val_spec, out, reuse_if_compatible=True)
+                ctx.lexical_scopes[-1][k_cpp] = VarBinding(k_cpp, k_flow, key_spec)
+                ctx.lexical_scopes[-1][v_cpp] = VarBinding(v_cpp, v_flow, val_spec)
+                per_iter.append(FprgAssign(variable=k_flow, expression=f"{r_bind.flow_name}[{idx_var}]"))
+                per_iter.append(FprgAssign(variable=v_flow, expression=f"{r_bind.val_array_name}[{idx_var}]"))
+                if is_ref and not is_const:
+                    write_back_stmts.append(FprgAssign(variable=f"{r_bind.val_array_name}[{idx_var}]", expression=v_flow))
+            else:
+                extractor.extract_type(type_node, decl_node, is_const=is_const, allow_pair=True)
+                pair_cpp = extractor._extract_declarator_name(decl_node)
+                p_first = ctx.declare_local(f"{pair_cpp}First", key_spec, out, reuse_if_compatible=True)
+                p_second = ctx.declare_local(f"{pair_cpp}Second", val_spec, out, reuse_if_compatible=True)
+                pair_spec = CppTypeSpec(
+                    kind="pair",
+                    flow_type=val_spec.flow_type,
+                    key_type=key_spec,
+                    val_type=val_spec,
+                    is_ref=is_ref,
+                    is_const=is_const,
+                )
+                ctx.lexical_scopes[-1][pair_cpp] = VarBinding(pair_cpp, p_first, pair_spec, val_var_name=p_second)
+                per_iter.append(FprgAssign(variable=p_first, expression=f"{r_bind.flow_name}[{idx_var}]"))
+                per_iter.append(FprgAssign(variable=p_second, expression=f"{r_bind.val_array_name}[{idx_var}]"))
+                if is_ref and not is_const:
+                    write_back_stmts.append(FprgAssign(variable=f"{r_bind.val_array_name}[{idx_var}]", expression=p_second))
+
+        elif target_kind == "string":
+            elem_cpp_name = extractor._extract_declarator_name(decl_node)
+            elem_spec = CppTypeSpec(kind="scalar", flow_type="String", is_ref=is_ref, is_const=is_const)
+            elem_flow = ctx.declare_local(elem_cpp_name, elem_spec, out, reuse_if_compatible=True)
+            ctx.lexical_scopes[-1][elem_cpp_name] = VarBinding(elem_cpp_name, elem_flow, elem_spec)
+            per_iter.append(FprgAssign(variable=elem_flow, expression=f"Char({str_var}, {idx_var})"))
+            if is_ref and not is_const and str_write_back_target:
+                self.need_str_set_char = True
+                write_back_stmts.append(
+                    FprgAssign(
+                        variable=str_write_back_target,
+                        expression=f"{self.str_set_char_name}({str_write_back_target}, {idx_var}, {elem_flow})",
+                    )
+                )
+
         else:
-            end_expr = f"Size({r_bind.flow_name}) - 1"
+            # vector, array, or init_list
+            elem_cpp_name = extractor._extract_declarator_name(decl_node)
+            if target_kind == "init_list" and init_list_elem_spec is not None:
+                base_elem = init_list_elem_spec
+                arr_name = init_list_arr
+            elif r_bind is not None:
+                base_elem = r_bind.type_spec.elem_type or CppTypeSpec("scalar", r_bind.type_spec.flow_type)
+                arr_name = r_bind.flow_name
+            else:
+                ctx.pop_scope()
+                return
+            decl_spec = extractor.extract_type(type_node, decl_node, is_const=is_const)
+            elem_spec = CppTypeSpec(
+                kind=base_elem.kind,
+                flow_type=base_elem.flow_type,
+                elem_type=base_elem.elem_type,
+                class_name=base_elem.class_name,
+                is_ref=decl_spec.is_ref,
+                is_const=is_const,
+            )
+            elem_flow = ctx.declare_local(elem_cpp_name, elem_spec, out, reuse_if_compatible=True)
+            ctx.lexical_scopes[-1][elem_cpp_name] = VarBinding(elem_cpp_name, elem_flow, elem_spec)
+            per_iter.append(FprgAssign(variable=elem_flow, expression=f"{arr_name}[{idx_var}]"))
+            if decl_spec.is_ref and not is_const and elem_spec.kind == "scalar" and target_kind != "init_list":
+                write_back_stmts.append(FprgAssign(variable=f"{arr_name}[{idx_var}]", expression=elem_flow))
+
+        self._emit_indexed_loop(
+            body_node=body_node,
+            ctx=ctx,
+            out=out,
+            idx_var=idx_var,
+            end_expr=end_expr,
+            per_iter_assigns=per_iter,
+            write_back_stmts=write_back_stmts,
+        )
+        ctx.pop_scope()
+
+    def _resolve_iterator_container(self, iter_node: Any, ctx: FunctionContext) -> Optional[Tuple[str, Optional[VarBinding], str]]:
+        """Resolve an iterator begin/cbegin/std::begin/array expression to (kind, binding, raw_arr_name)."""
+        if iter_node is None:
+            return None
+        if iter_node.type == "call_expression":
+            fn_n = iter_node.child_by_field_name("function")
+            args_n = iter_node.child_by_field_name("arguments")
+            if fn_n is not None and fn_n.type == "field_expression":
+                mname = node_text(fn_n.child_by_field_name("field")).strip()
+                recv = fn_n.child_by_field_name("argument")
+                if mname in ("begin", "cbegin") and recv is not None and recv.type == "identifier":
+                    b = ctx.lookup(node_text(recv).strip())
+                    if b is not None:
+                        if b.type_spec.kind in ("vector", "array", "map"):
+                            return b.type_spec.kind, b, b.flow_name
+                        if b.type_spec.kind == "scalar" and b.type_spec.flow_type == "String":
+                            return "string", b, b.flow_name
+            elif fn_n is not None:
+                fn_base = node_text(fn_n).strip().split("::")[-1].strip()
+                if fn_base in ("begin", "cbegin") and args_n is not None and len(args_n.named_children) == 1:
+                    arg0 = args_n.named_children[0]
+                    if arg0.type == "identifier":
+                        b = ctx.lookup(node_text(arg0).strip())
+                        if b is not None:
+                            if b.type_spec.kind in ("vector", "array", "map"):
+                                return b.type_spec.kind, b, b.flow_name
+                            if b.type_spec.kind == "scalar" and b.type_spec.flow_type == "String":
+                                return "string", b, b.flow_name
+        elif iter_node.type == "identifier":
+            b = ctx.lookup(node_text(iter_node).strip())
+            if b is not None and b.type_spec.kind == "array":
+                return "array", b, b.flow_name
+        return None
+
+    def _lower_std_for_each(self, call_node: Any, ctx: FunctionContext, out: List[FprgStmt]) -> None:
+        fn_node = call_node.child_by_field_name("function")
+        fn_base = node_text(fn_node).strip().split("::")[-1].strip()
+        args_node = call_node.child_by_field_name("arguments")
+        args = list(args_node.named_children) if args_node is not None else []
+        if len(args) != 3:
+            self.warnings.error(f"std::{fn_base}() requires 3 arguments (begin, end/count, func).", call_node)
+            return
+
+        first_arg, second_arg, fn_arg = args[0], args[1], args[2]
+        resolved = self._resolve_iterator_container(first_arg, ctx)
+        if resolved is None:
+            self.warnings.error(
+                f"Unsupported range expression '{node_text(first_arg).strip()}' in std::{fn_base}().",
+                call_node,
+            )
+            return
+        target_kind, r_bind, arr_or_str = resolved
+        if r_bind is None:
+            self.warnings.error(f"Could not resolve container for std::{fn_base}().", call_node)
+            return
+
+        if fn_base == "for_each_n":
+            n_expr, _ = self._lower_expr(second_arg, ctx, out)
+            end_expr = f"({n_expr}) - 1"
+        else:
+            # Verify end iterator matches container (or arr + n)
+            if second_arg.type == "binary_expression" and self._binary_op_str(second_arg) == "+" and target_kind == "array":
+                lhs_txt = node_text(second_arg.child_by_field_name("left")).strip()
+                if lhs_txt == r_bind.cpp_name:
+                    n_expr, _ = self._lower_expr(second_arg.child_by_field_name("right"), ctx, out)
+                    end_expr = f"({n_expr}) - 1"
+                else:
+                    self.warnings.error(
+                        f"Mismatched end iterator '{node_text(second_arg).strip()}' in std::for_each().",
+                        call_node,
+                    )
+                    return
+            else:
+                if target_kind == "vector":
+                    sz_expr = f"{r_bind.size_var_name}[0]" if r_bind.size_is_ref_array else r_bind.size_var_name
+                    end_expr = f"{sz_expr} - 1"
+                elif target_kind == "map":
+                    sz_expr = f"{r_bind.size_var_name}[0]" if r_bind.size_is_ref_array else r_bind.size_var_name
+                    end_expr = f"{sz_expr} - 1"
+                elif target_kind == "array":
+                    end_expr = f"Size({arr_or_str}) - 1"
+                else:
+                    end_expr = f"Len({arr_or_str}) - 1"
 
         idx_var = ctx.declare_temp("idx", "Integer", out)
-        elem_flow = ctx.declare_local(elem_cpp_name, elem_spec, out, reuse_if_compatible=True)
-        ctx.lexical_scopes[-1][elem_cpp_name] = VarBinding(elem_cpp_name, elem_flow, elem_spec)
 
-        has_brk, has_cnt, has_ret = self._scan_loop_jumps(body_node)
-        if not (has_brk or has_cnt or has_ret):
-            loop_body: List[FprgStmt] = [FprgAssign(variable=elem_flow, expression=f"{r_bind.flow_name}[{idx_var}]")]
-            if body_node is not None:
-                if body_node.type == "compound_statement":
-                    self._lower_block_children(body_node.named_children, ctx, loop_body, is_tail_of_func=False)
-                else:
-                    self._lower_stmt(body_node, ctx, loop_body, is_tail_stmt=False)
-            if write_back:
-                loop_body.append(FprgAssign(variable=f"{r_bind.flow_name}[{idx_var}]", expression=elem_flow))
-            out.append(FprgFor(variable=idx_var, start="0", end=end_expr, direction="inc", step="1", body=loop_body))
-        else:
-            out.append(FprgAssign(variable=idx_var, expression="0"))
-            lg = LoopGuard()
-            if has_brk:
-                lg.break_flag = ctx.declare_temp("brkFlag", "Boolean", out)
-                out.append(FprgAssign(variable=lg.break_flag, expression="false"))
-            if has_cnt:
-                lg.continue_flag = ctx.declare_temp("cntFlag", "Boolean", out)
-            guards = [f"({idx_var} <= ({end_expr}))"]
-            if lg.break_flag:
-                guards.append(f"NOT {lg.break_flag}")
-            if has_ret and ctx.ret_flag:
-                guards.append(f"NOT {ctx.ret_flag}")
-            w_body: List[FprgStmt] = []
-            if lg.continue_flag:
-                w_body.append(FprgAssign(variable=lg.continue_flag, expression="false"))
-            w_body.append(FprgAssign(variable=elem_flow, expression=f"{r_bind.flow_name}[{idx_var}]"))
-            ctx.loop_stack.append(lg)
-            if body_node is not None:
-                if body_node.type == "compound_statement":
-                    self._lower_block_children(body_node.named_children, ctx, w_body, is_tail_of_func=False)
-                else:
-                    self._lower_stmt(body_node, ctx, w_body, is_tail_stmt=False)
-            ctx.loop_stack.pop()
-            if write_back:
-                w_body.append(FprgAssign(variable=f"{r_bind.flow_name}[{idx_var}]", expression=elem_flow))
-            upd_g = ([f"NOT {lg.break_flag}"] if lg.break_flag else []) + ([f"NOT {ctx.ret_flag}"] if (has_ret and ctx.ret_flag) else [])
-            inc_st = [FprgAssign(variable=idx_var, expression=f"{idx_var} + 1")]
-            if upd_g:
-                w_body.append(FprgIf(expression=" AND ".join(upd_g), then_branch=inc_st, else_branch=[]))
+        if fn_arg.type == "lambda_expression":
+            lam_decl = fn_arg.child_by_field_name("declarator")
+            lam_body = fn_arg.child_by_field_name("body")
+            if fn_arg.child_by_field_name("template_parameters") is not None:
+                self.warnings.error("Generic template lambdas are not supported yet in std::for_each().", fn_arg)
+                return
+            plist = lam_decl.child_by_field_name("parameters") if lam_decl is not None else None
+            if plist is None and lam_decl is not None:
+                plist = next((c for c in lam_decl.named_children if c.type == "parameter_list"), None)
+            param_nodes = [
+                c for c in (plist.named_children if plist is not None else [])
+                if c.type in ("parameter_declaration", "optional_parameter_declaration")
+            ]
+            if len(param_nodes) != 1:
+                self.warnings.error(
+                    f"std::{fn_base}() lambda must take exactly 1 parameter, got {len(param_nodes)}.",
+                    fn_arg,
+                )
+                return
+            pnode = param_nodes[0]
+            extractor = CppAstExtractor(self.warnings)
+            extractor.known_classes = set(self.unit.classes.keys())
+            p_const = any(c.type == "type_qualifier" and "const" in node_text(c) for c in pnode.named_children)
+            pt_node = pnode.child_by_field_name("type")
+            pd_node = pnode.child_by_field_name("declarator")
+            p_ref = extractor._contains_type(pd_node, "reference_declarator")
+            p_cpp = extractor._extract_declarator_name(pd_node) or "elem"
+
+            ctx.push_scope()
+            per_iter: List[FprgStmt] = []
+            write_back_stmts: List[FprgStmt] = []
+            if target_kind == "map":
+                extractor.extract_type(pt_node, pd_node, is_const=p_const, allow_pair=True)
+                key_spec = r_bind.type_spec.key_type or CppTypeSpec("scalar", "Integer")
+                val_spec = r_bind.type_spec.val_type or CppTypeSpec("scalar", "Integer")
+                p_first = ctx.declare_local(f"{p_cpp}First", key_spec, out, reuse_if_compatible=True)
+                p_second = ctx.declare_local(f"{p_cpp}Second", val_spec, out, reuse_if_compatible=True)
+                pair_spec = CppTypeSpec(
+                    kind="pair",
+                    flow_type=val_spec.flow_type,
+                    key_type=key_spec,
+                    val_type=val_spec,
+                    is_ref=p_ref,
+                    is_const=p_const,
+                )
+                ctx.lexical_scopes[-1][p_cpp] = VarBinding(p_cpp, p_first, pair_spec, val_var_name=p_second)
+                per_iter.append(FprgAssign(variable=p_first, expression=f"{r_bind.flow_name}[{idx_var}]"))
+                per_iter.append(FprgAssign(variable=p_second, expression=f"{r_bind.val_array_name}[{idx_var}]"))
+                if p_ref and not p_const:
+                    write_back_stmts.append(FprgAssign(variable=f"{r_bind.val_array_name}[{idx_var}]", expression=p_second))
+            elif target_kind == "string":
+                elem_spec = CppTypeSpec(kind="scalar", flow_type="String", is_ref=p_ref, is_const=p_const)
+                elem_flow = ctx.declare_local(p_cpp, elem_spec, out, reuse_if_compatible=True)
+                ctx.lexical_scopes[-1][p_cpp] = VarBinding(p_cpp, elem_flow, elem_spec)
+                per_iter.append(FprgAssign(variable=elem_flow, expression=f"Char({arr_or_str}, {idx_var})"))
+                if p_ref and not p_const:
+                    self.need_str_set_char = True
+                    write_back_stmts.append(
+                        FprgAssign(
+                            variable=arr_or_str,
+                            expression=f"{self.str_set_char_name}({arr_or_str}, {idx_var}, {elem_flow})",
+                        )
+                    )
             else:
-                w_body.extend(inc_st)
-            out.append(FprgWhile(expression=" AND ".join(guards), body=w_body))
+                base_elem = r_bind.type_spec.elem_type or CppTypeSpec("scalar", r_bind.type_spec.flow_type)
+                elem_spec = CppTypeSpec(
+                    kind=base_elem.kind,
+                    flow_type=base_elem.flow_type,
+                    elem_type=base_elem.elem_type,
+                    class_name=base_elem.class_name,
+                    is_ref=p_ref,
+                    is_const=p_const,
+                )
+                elem_flow = ctx.declare_local(p_cpp, elem_spec, out, reuse_if_compatible=True)
+                ctx.lexical_scopes[-1][p_cpp] = VarBinding(p_cpp, elem_flow, elem_spec)
+                per_iter.append(FprgAssign(variable=elem_flow, expression=f"{arr_or_str}[{idx_var}]"))
+                if p_ref and not p_const and elem_spec.kind == "scalar":
+                    write_back_stmts.append(FprgAssign(variable=f"{arr_or_str}[{idx_var}]", expression=elem_flow))
 
-        ctx.pop_scope()
+            self._emit_indexed_loop(
+                body_node=lam_body,
+                ctx=ctx,
+                out=out,
+                idx_var=idx_var,
+                end_expr=end_expr,
+                per_iter_assigns=per_iter,
+                write_back_stmts=write_back_stmts,
+                treat_return_as_continue=True,
+            )
+            ctx.pop_scope()
+            return
+
+        if fn_arg.type in ("identifier", "qualified_identifier"):
+            fn_raw = node_text(fn_arg).strip().split("::")[-1].strip()
+            target_fn = next((f for f in self.unit.free_functions if f.cpp_name == fn_raw), None)
+            if target_fn is None:
+                self.warnings.error(
+                    f"Function '{fn_raw}' passed to std::{fn_base}() was not found in this source unit.",
+                    fn_arg,
+                )
+                return
+            if target_kind == "map":
+                if len(target_fn.params) == 2:
+                    call_args = [f"{r_bind.flow_name}[{idx_var}]", f"{r_bind.val_array_name}[{idx_var}]"]
+                else:
+                    self.warnings.error(
+                        f"Function '{fn_raw}' used with std::{fn_base}() on a map must accept (key, value) parameters.",
+                        fn_arg,
+                    )
+                    return
+            elif target_kind == "string":
+                call_args = [f"Char({arr_or_str}, {idx_var})"]
+            else:
+                call_args = [f"{arr_or_str}[{idx_var}]"]
+            for req_c in target_fn.needed_classes:
+                call_args.extend(self.unit.classes[req_c].store_arg_names())
+            out.append(FprgFor(
+                variable=idx_var,
+                start="0",
+                end=end_expr,
+                direction="inc",
+                step="1",
+                body=[FprgCall(expression=f"{target_fn.flow_name}({', '.join(call_args)})")],
+            ))
+            return
+
+        self.warnings.error(
+            f"Unsupported callable '{node_text(fn_arg).strip()}' passed to std::{fn_base}().",
+            fn_arg,
+        )
 
     def _lower_switch(self, node: Any, ctx: FunctionContext, out: List[FprgStmt]) -> None:
         ctx.push_scope()
@@ -2119,6 +3025,10 @@ class CppToFlowgorithmMapper:
         ctx.pop_scope()
 
     def _lower_return(self, node: Any, ctx: FunctionContext, out: List[FprgStmt], is_tail_stmt: bool = False) -> None:
+        if ctx.lambda_return_as_continue:
+            if ctx.loop_stack and ctx.loop_stack[-1].continue_flag:
+                out.append(FprgAssign(variable=ctx.loop_stack[-1].continue_flag, expression="true"))
+            return
         if node.named_children and ctx.ret_var:
             val_expr, _ = self._lower_expr(node.named_children[0], ctx, out)
             out.append(FprgAssign(variable=ctx.ret_var, expression=val_expr))
@@ -2151,6 +3061,10 @@ class CppToFlowgorithmMapper:
 
         if et == "call_expression":
             fn_txt = node_text(expr_node.child_by_field_name("function")).strip()
+            fn_base = fn_txt.split("::")[-1].strip()
+            if fn_base in ("for_each", "for_each_n"):
+                self._lower_std_for_each(expr_node, ctx, out)
+                return
             if fn_txt in ("getline", "std::getline"):
                 args_n = expr_node.child_by_field_name("arguments")
                 if args_n and len(args_n.named_children) >= 2:
@@ -2166,6 +3080,44 @@ class CppToFlowgorithmMapper:
             lhs_node = expr_node.child_by_field_name("left")
             rhs_node = expr_node.child_by_field_name("right")
             op = self._assign_op_str(expr_node)
+            if op == "=":
+                if lhs_node is not None and lhs_node.type == "subscript_expression":
+                    arg_n = lhs_node.child_by_field_name("argument")
+                    if arg_n is not None and arg_n.type == "identifier":
+                        mb = ctx.lookup(node_text(arg_n).strip())
+                        if mb is not None and mb.type_spec.kind == "map":
+                            k_expr = self._extract_subscript_index(lhs_node, ctx, out)
+                            rval, _ = self._lower_expr(rhs_node, ctx, out)
+                            kt = mb.type_spec.key_type.flow_type if mb.type_spec.key_type else "Integer"
+                            vt = mb.type_spec.val_type.flow_type if mb.type_spec.val_type else "Integer"
+                            sz_lval = f"{mb.size_var_name}[0]" if mb.size_is_ref_array else mb.size_var_name
+                            set_fn = self._get_map_set_helper(kt, vt, mb.type_spec.is_ordered_map)
+                            out.append(FprgAssign(
+                                variable=sz_lval,
+                                expression=f"{set_fn}({mb.flow_name}, {mb.val_array_name}, {sz_lval}, {k_expr}, {rval})",
+                            ))
+                            return
+                if lhs_node is not None and lhs_node.type == "call_expression":
+                    fn_l = lhs_node.child_by_field_name("function")
+                    if fn_l is not None and fn_l.type == "field_expression":
+                        recv_l = fn_l.child_by_field_name("argument")
+                        m_l = node_text(fn_l.child_by_field_name("field")).strip()
+                        if m_l == "at" and recv_l is not None and recv_l.type == "identifier":
+                            mb = ctx.lookup(node_text(recv_l).strip())
+                            if mb is not None and mb.type_spec.kind == "map":
+                                args_l = lhs_node.child_by_field_name("arguments")
+                                if args_l is not None and args_l.named_children:
+                                    k_expr, _ = self._lower_expr(args_l.named_children[0], ctx, out)
+                                    rval, _ = self._lower_expr(rhs_node, ctx, out)
+                                    kt = mb.type_spec.key_type.flow_type if mb.type_spec.key_type else "Integer"
+                                    vt = mb.type_spec.val_type.flow_type if mb.type_spec.val_type else "Integer"
+                                    sz_lval = f"{mb.size_var_name}[0]" if mb.size_is_ref_array else mb.size_var_name
+                                    set_fn = self._get_map_set_helper(kt, vt, mb.type_spec.is_ordered_map)
+                                    out.append(FprgAssign(
+                                        variable=sz_lval,
+                                        expression=f"{set_fn}({mb.flow_name}, {mb.val_array_name}, {sz_lval}, {k_expr}, {rval})",
+                                    ))
+                                    return
             lval, lspec = self._lower_lvalue(lhs_node, ctx, out)
             rval, rspec = self._lower_expr(rhs_node, ctx, out)
             if op == "=":
@@ -2181,7 +3133,7 @@ class CppToFlowgorithmMapper:
                 elif base_op in ("+", "-", "*", "/"):
                     comb = f"{lval} {base_op} ({rval})"
                 else:
-                    self.warnings.warn(f"Bitwise compound assignment '{op}' is not supported in Flowgorithm.", expr_node)
+                    self.warnings.error(f"Bitwise compound assignment '{op}' is not supported yet in Flowgorithm.", expr_node)
                     comb = rval
                 out.append(FprgAssign(variable=lval, expression=comb))
             return
@@ -2207,6 +3159,10 @@ class CppToFlowgorithmMapper:
             raw = node_text(item).strip()
             if raw in ("endl", "std::endl", "flush", "std::flush"):
                 flush(newline=raw.endswith("endl"))
+                continue
+            manip_base = raw.split("(", 1)[0].split("::")[-1].strip()
+            if manip_base in UNSUPPORTED_STREAM_MANIPULATORS:
+                self.warnings.error(f"Stream manipulator '{raw}' is not supported yet in Flowgorithm.", item)
                 continue
             if item.type == "char_literal":
                 ch_val = decode_cpp_escapes(raw[1:-1])
@@ -2267,6 +3223,41 @@ class CppToFlowgorithmMapper:
             arg_n = node.child_by_field_name("argument")
             idx_expr = self._extract_subscript_index(node, ctx, pre)
             base_lval, base_spec = self._lower_lvalue(arg_n, ctx, pre)
+            if base_spec.kind == "map":
+                mb = ctx.lookup(node_text(arg_n).strip()) if arg_n.type == "identifier" else None
+                if mb is not None and mb.type_spec.kind == "map":
+                    key_spec = mb.type_spec.key_type or CppTypeSpec("scalar", "Integer")
+                    val_spec = mb.type_spec.val_type or CppTypeSpec("scalar", "Integer")
+                    kt, vt = key_spec.flow_type, val_spec.flow_type
+                    sz_lval = f"{mb.size_var_name}[0]" if mb.size_is_ref_array else mb.size_var_name
+                    self.needed_map_find.add(kt)
+                    find_fn = self.map_find_names[kt]
+                    set_fn = self._get_map_set_helper(kt, vt, mb.type_spec.is_ordered_map)
+                    k_tmp = ctx.declare_temp("mapKey", kt, pre)
+                    pre.append(FprgAssign(variable=k_tmp, expression=idx_expr))
+                    idx_tmp = ctx.declare_temp("mapIdx", "Integer", pre)
+                    pre.append(FprgAssign(variable=idx_tmp, expression=f"{find_fn}({mb.flow_name}, {sz_lval}, {k_tmp})"))
+                    pre.append(FprgIf(
+                        expression=f"{idx_tmp} = -1",
+                        then_branch=[
+                            FprgAssign(
+                                variable=sz_lval,
+                                expression=f"{set_fn}({mb.flow_name}, {mb.val_array_name}, {sz_lval}, {k_tmp}, {val_spec.default_literal()})",
+                            ),
+                            FprgAssign(
+                                variable=idx_tmp,
+                                expression=f"{find_fn}({mb.flow_name}, {sz_lval}, {k_tmp})",
+                            ),
+                        ],
+                        else_branch=[],
+                    ))
+                    return f"{mb.val_array_name}[{idx_tmp}]", val_spec
+            if base_spec.kind not in ("array", "vector"):
+                self.warnings.error(
+                    f"Subscript assignment on non-indexable type '{base_spec.kind}' is not supported yet.",
+                    node,
+                )
+                return base_lval, base_spec
             elem_spec = base_spec.elem_type or CppTypeSpec("scalar", base_spec.flow_type)
             return f"{base_lval}[{idx_expr}]", elem_spec
 
@@ -2279,7 +3270,44 @@ class CppToFlowgorithmMapper:
                     if fld.is_static:
                         return f"{ctx.current_class.static_array_names[fname]}[0]", fld.type_spec
                     return f"{ctx.current_class.field_array_names[fname]}[{ctx.self_id_var}]", fld.type_spec
+
+            # Unwrap (*it).first / (*it).second for map iterators
+            unwrapped = arg_n
+            while unwrapped is not None and unwrapped.type == "parenthesized_expression" and unwrapped.named_children:
+                unwrapped = unwrapped.named_children[0]
+            if unwrapped is not None and unwrapped.type == "pointer_expression" and unwrapped.named_children:
+                op_txt = node_text(unwrapped).strip()
+                if op_txt.startswith("*"):
+                    inner = unwrapped.named_children[-1]
+                    while inner.type == "parenthesized_expression" and inner.named_children:
+                        inner = inner.named_children[0]
+                    inner_expr, inner_spec = self._lower_expr(inner, ctx, pre)
+                    if inner_spec.kind == "map_iter" and inner_spec.iter_target:
+                        mb = ctx.lookup(inner_spec.iter_target)
+                        if mb is not None and fname in ("first", "second"):
+                            k_sp = mb.type_spec.key_type or CppTypeSpec("scalar", "Integer")
+                            v_sp = mb.type_spec.val_type or CppTypeSpec("scalar", "Integer")
+                            if fname == "first":
+                                return f"{mb.flow_name}[{inner_expr}]", k_sp
+                            return f"{mb.val_array_name}[{inner_expr}]", v_sp
+
             obj_expr, obj_spec = self._lower_expr(arg_n, ctx, pre)
+            if obj_spec.kind == "map_iter" and obj_spec.iter_target:
+                mb = ctx.lookup(obj_spec.iter_target)
+                if mb is not None and fname in ("first", "second"):
+                    k_sp = mb.type_spec.key_type or CppTypeSpec("scalar", "Integer")
+                    v_sp = mb.type_spec.val_type or CppTypeSpec("scalar", "Integer")
+                    if fname == "first":
+                        return f"{mb.flow_name}[{obj_expr}]", k_sp
+                    return f"{mb.val_array_name}[{obj_expr}]", v_sp
+            if obj_spec.kind == "pair" and arg_n.type == "identifier":
+                pb = ctx.lookup(node_text(arg_n).strip())
+                if pb is not None and fname in ("first", "second"):
+                    k_sp = pb.type_spec.key_type or CppTypeSpec("scalar", "Integer")
+                    v_sp = pb.type_spec.val_type or CppTypeSpec("scalar", "Integer")
+                    if fname == "first":
+                        return pb.flow_name, k_sp
+                    return pb.val_var_name, v_sp
             if obj_spec.class_name and obj_spec.class_name in self.unit.classes:
                 cdef = self.unit.classes[obj_spec.class_name]
                 fld = cdef.get_field(fname)
@@ -2292,6 +3320,11 @@ class CppToFlowgorithmMapper:
                     if fld.is_static:
                         return f"{cdef.static_array_names[fname]}[0]", fld.type_spec
                     return f"{cdef.field_array_names[fname]}[{obj_expr}]", fld.type_spec
+            self.warnings.error(
+                f"Unsupported member access '{node_text(node).strip()}'.",
+                node,
+            )
+            return "0", CppTypeSpec("scalar", "Integer")
 
         return self._lower_expr(node, ctx, pre)
 
@@ -2346,6 +3379,10 @@ class CppToFlowgorithmMapper:
                 return ce, CppTypeSpec("scalar", ct)
             if raw in ("M_PI", "PI"):
                 return "pi", CppTypeSpec("scalar", "Real")
+            if raw == "INT_MAX":
+                return "2147483647", CppTypeSpec("scalar", "Integer")
+            if raw == "INT_MIN":
+                return "-2147483648", CppTypeSpec("scalar", "Integer")
             return to_camel_identifier(raw), CppTypeSpec("scalar", "Integer")
 
         if nt == "qualified_identifier":
@@ -2365,8 +3402,24 @@ class CppToFlowgorithmMapper:
             arg_n = node.child_by_field_name("argument")
             idx_expr = self._extract_subscript_index(node, ctx, pre)
             base_expr, base_spec = self._lower_expr(arg_n, ctx, pre)
+            if base_spec.kind == "map":
+                mb = ctx.lookup(node_text(arg_n).strip()) if arg_n.type == "identifier" else None
+                if mb is not None and mb.type_spec.kind == "map":
+                    kt = mb.type_spec.key_type.flow_type if mb.type_spec.key_type else "Integer"
+                    val_spec = mb.type_spec.val_type or CppTypeSpec("scalar", "Integer")
+                    vt = val_spec.flow_type
+                    sz_lval = f"{mb.size_var_name}[0]" if mb.size_is_ref_array else mb.size_var_name
+                    self.needed_map_get.add((kt, vt))
+                    get_fn = self.map_get_names[(kt, vt)]
+                    return f"{get_fn}({mb.flow_name}, {mb.val_array_name}, {sz_lval}, {idx_expr})", val_spec
             if base_spec.kind == "scalar" and base_spec.flow_type == "String":
                 return f"Char({base_expr}, {idx_expr})", CppTypeSpec("scalar", "String")
+            if base_spec.kind not in ("array", "vector"):
+                self.warnings.error(
+                    f"Subscript access on non-indexable type '{base_spec.kind}' is not supported yet.",
+                    node,
+                )
+                return "0", CppTypeSpec("scalar", "Integer")
             elem_spec = base_spec.elem_type or CppTypeSpec("scalar", base_spec.flow_type)
             return f"{base_expr}[{idx_expr}]", elem_spec
 
@@ -2383,22 +3436,56 @@ class CppToFlowgorithmMapper:
             if op == "+":
                 return a_str, a_spec
             if op == "~":
-                self.warnings.warn("Bitwise NOT ('~') is not supported in Flowgorithm.", node)
+                self.warnings.error("Bitwise NOT ('~') is not supported yet in Flowgorithm.", node)
                 return a_str, a_spec
+            self.warnings.error(f"Unary operator '{op}' is not supported yet in Flowgorithm.", node)
+            return a_str, a_spec
 
         if nt == "pointer_expression":
-            self.warnings.warn(f"Pointer operator ('{raw}') is not supported in Flowgorithm.", node)
+            self.warnings.error(f"Pointer operator ('{raw}') is not supported yet in Flowgorithm.", node)
             if node.named_children:
                 return self._lower_expr(node.named_children[-1], ctx, pre)
             return "0", CppTypeSpec("scalar", "Integer")
 
         if nt in ("new_expression", "delete_expression"):
-            self.warnings.warn(f"Dynamic memory operator ('{raw}') is not supported in Flowgorithm.", node)
+            self.warnings.error(f"Dynamic memory operator ('{raw}') is not supported yet in Flowgorithm.", node)
             return "-1", CppTypeSpec("scalar", "Integer")
 
         if nt == "lambda_expression":
-            self.warnings.warn("C++ lambda expressions are not supported in Flowgorithm.", node)
+            self.warnings.error("Standalone C++ lambda expressions are not supported yet in Flowgorithm.", node)
             return "0", CppTypeSpec("scalar", "Integer")
+
+        if nt in (
+            "sizeof_expression", "alignof_expression", "offsetof_expression",
+            "typeid_expression", "co_await_expression", "fold_expression",
+            "throw_statement", "user_defined_literal",
+        ):
+            self.warnings.error(f"C++ expression '{nt}' ('{raw[:60]}') is not supported yet in Flowgorithm.", node)
+            return "0", CppTypeSpec("scalar", "Integer")
+
+        if nt == "assignment_expression":
+            lhs_node = node.child_by_field_name("left")
+            rhs_node = node.child_by_field_name("right")
+            op = self._assign_op_str(node)
+            lval, lspec = self._lower_lvalue(lhs_node, ctx, pre)
+            rval, rspec = self._lower_expr(rhs_node, ctx, pre)
+            if op == "=":
+                pre.append(FprgAssign(variable=lval, expression=rval))
+            else:
+                base_op = op[:-1]
+                if base_op == "+" and (lspec.flow_type == "String" or rspec.flow_type == "String"):
+                    comb = f"{lval} & ({rval})"
+                elif base_op == "%":
+                    comb = f"({lval}) MOD ({rval})"
+                elif base_op == "/" and lspec.flow_type == "Integer" and rspec.flow_type == "Integer":
+                    comb = f"Int(({lval}) / ({rval}))"
+                elif base_op in ("+", "-", "*", "/"):
+                    comb = f"{lval} {base_op} ({rval})"
+                else:
+                    self.warnings.error(f"Bitwise compound assignment '{op}' is not supported yet in Flowgorithm.", node)
+                    comb = rval
+                pre.append(FprgAssign(variable=lval, expression=comb))
+            return lval, lspec
 
         if nt == "update_expression":
             arg_n = node.child_by_field_name("argument")
@@ -2443,9 +3530,11 @@ class CppToFlowgorithmMapper:
                 if lt.flow_type == "Integer" and rt.flow_type == "Integer":
                     return f"Int(({ls}) / ({rs}))", CppTypeSpec("scalar", "Integer")
                 return f"({ls}) / ({rs})", CppTypeSpec("scalar", "Real")
-            if op in ("&", "|", "^", "<<", ">>"):
-                self.warnings.warn(f"Bitwise operator '{op}' is not supported in Flowgorithm.", node)
+            if op in ("&", "|", "^", "<<", ">>", "<=>"):
+                self.warnings.error(f"Operator '{op}' is not supported yet in Flowgorithm.", node)
                 return f"({ls})", lt
+            self.warnings.error(f"Binary operator '{op}' is not supported yet in Flowgorithm.", node)
+            return f"({ls})", lt
 
         if nt == "conditional_expression":
             c_str, _ = self._lower_expr(node.child_by_field_name("condition"), ctx, pre)
@@ -2471,7 +3560,8 @@ class CppToFlowgorithmMapper:
             if tname in self.unit.classes and val is not None:
                 return self._build_ctor_call_expr(tname, list(val.named_children), ctx, pre), CppTypeSpec("class", "Integer", class_name=tname)
 
-        return raw, CppTypeSpec("scalar", "Integer")
+        self.warnings.error(f"Unsupported C++ expression '{nt}' ('{raw[:60]}').", node)
+        return "0", CppTypeSpec("scalar", "Integer")
 
     def _lower_call_stmt(self, call_node: Any, ctx: FunctionContext, out: List[FprgStmt]) -> None:
         expr_or_none, _, post_stmts = self._translate_call(call_node, ctx, out)
@@ -2506,7 +3596,10 @@ class CppToFlowgorithmMapper:
             if recv_node.type == "identifier":
                 vb = ctx.lookup(node_text(recv_node).strip())
                 if vb is not None and vb.type_spec.kind == "vector":
-                    res_e, res_t = self._handle_vector_method(vb, mname, arg_nodes, ctx, pre)
+                    res_e, res_t = self._handle_vector_method(vb, mname, arg_nodes, ctx, pre, call_node=call_node)
+                    return res_e, res_t, []
+                if vb is not None and vb.type_spec.kind == "map":
+                    res_e, res_t = self._handle_map_method(vb, mname, arg_nodes, ctx, pre, call_node=call_node)
                     return res_e, res_t, []
 
             recv_expr, recv_spec = self._lower_expr(recv_node, ctx, pre)
@@ -2519,6 +3612,20 @@ class CppToFlowgorithmMapper:
                     lval, _ = self._lower_lvalue(recv_node, ctx, pre)
                     pre.append(FprgAssign(variable=lval, expression='""'))
                     return None, CppTypeSpec("void", "None"), []
+                if mname == "at" and arg_nodes:
+                    idx_e, _ = self._lower_expr(arg_nodes[0], ctx, pre)
+                    return f"Char({recv_expr}, {idx_e})", CppTypeSpec("scalar", "String"), []
+                if mname == "front":
+                    return f"Char({recv_expr}, 0)", CppTypeSpec("scalar", "String"), []
+                if mname == "back":
+                    return f"Char({recv_expr}, Len({recv_expr}) - 1)", CppTypeSpec("scalar", "String"), []
+                if mname in ("push_back", "append") and arg_nodes:
+                    lval, _ = self._lower_lvalue(recv_node, ctx, pre)
+                    add_e, _ = self._lower_expr(arg_nodes[0], ctx, pre)
+                    pre.append(FprgAssign(variable=lval, expression=f"{lval} & ({add_e})"))
+                    return None, CppTypeSpec("void", "None"), []
+                self.warnings.error(f"std::string method '{mname}()' is not supported yet in Flowgorithm.", call_node)
+                return None, CppTypeSpec("void", "None"), []
 
             target_cls = (
                 ctx.current_class.name
@@ -2535,6 +3642,11 @@ class CppToFlowgorithmMapper:
                     for req_c in meth.needed_classes:
                         call_args.extend(self.unit.classes[req_c].store_arg_names())
                     return f"{meth.flow_name}({', '.join(call_args)})", meth.return_type, post_stmts
+            self.warnings.error(
+                f"Unsupported method call '{node_text(fn_node).strip()}()'.",
+                call_node,
+            )
+            return None, CppTypeSpec("void", "None"), []
 
         fn_raw = node_text(fn_node).strip()
         fn_base = fn_raw.split("::")[-1].strip()
@@ -2578,8 +3690,139 @@ class CppToFlowgorithmMapper:
                 call_args.extend(self.unit.classes[req_c].store_arg_names())
             return f"{target_fn.flow_name}({', '.join(call_args)})", target_fn.return_type, post_stmts
 
-        eval_args = [self._lower_expr(a, ctx, pre)[0] for a in arg_nodes]
-        return f"{to_camel_identifier(fn_base)}({', '.join(eval_args)})", CppTypeSpec("scalar", "Integer"), []
+        self.warnings.error(f"Unsupported function call '{fn_raw}()'.", call_node)
+        return None, CppTypeSpec("void", "None"), []
+
+    def _handle_map_method(
+        self,
+        mb: VarBinding,
+        mname: str,
+        arg_nodes: List[Any],
+        ctx: FunctionContext,
+        pre: List[FprgStmt],
+        call_node: Any = None,
+    ) -> Tuple[Optional[str], CppTypeSpec]:
+        key_spec = mb.type_spec.key_type or CppTypeSpec("scalar", "Integer")
+        val_spec = mb.type_spec.val_type or CppTypeSpec("scalar", "Integer")
+        kt, vt = key_spec.flow_type, val_spec.flow_type
+        sz_lval = f"{mb.size_var_name}[0]" if mb.size_is_ref_array else mb.size_var_name
+        keys_arr, vals_arr = mb.flow_name, mb.val_array_name
+
+        if mname == "size":
+            return sz_lval, CppTypeSpec("scalar", "Integer")
+
+        if mname == "empty":
+            return f"({sz_lval} = 0)", CppTypeSpec("scalar", "Boolean")
+
+        if mname == "clear":
+            pre.append(FprgAssign(variable=sz_lval, expression="0"))
+            return None, CppTypeSpec("void", "None")
+
+        if mname == "at" and arg_nodes:
+            k_expr, _ = self._lower_expr(arg_nodes[0], ctx, pre)
+            self.needed_map_get.add((kt, vt))
+            return f"{self.map_get_names[(kt, vt)]}({keys_arr}, {vals_arr}, {sz_lval}, {k_expr})", val_spec
+
+        if mname == "count" and arg_nodes:
+            k_expr, _ = self._lower_expr(arg_nodes[0], ctx, pre)
+            self.needed_map_count.add(kt)
+            return f"{self.map_count_names[kt]}({keys_arr}, {sz_lval}, {k_expr})", CppTypeSpec("scalar", "Integer")
+
+        if mname == "contains" and arg_nodes:
+            k_expr, _ = self._lower_expr(arg_nodes[0], ctx, pre)
+            self.needed_map_find.add(kt)
+            return f"({self.map_find_names[kt]}({keys_arr}, {sz_lval}, {k_expr}) <> -1)", CppTypeSpec("scalar", "Boolean")
+
+        if mname == "find" and arg_nodes:
+            k_expr, _ = self._lower_expr(arg_nodes[0], ctx, pre)
+            self.needed_map_find_iter.add(kt)
+            return (
+                f"{self.map_find_iter_names[kt]}({keys_arr}, {sz_lval}, {k_expr})",
+                CppTypeSpec(
+                    kind="map_iter",
+                    flow_type="Integer",
+                    key_type=key_spec,
+                    val_type=val_spec,
+                    iter_target=mb.cpp_name,
+                ),
+            )
+
+        if mname in ("begin", "cbegin"):
+            return "0", CppTypeSpec(
+                kind="map_iter",
+                flow_type="Integer",
+                key_type=key_spec,
+                val_type=val_spec,
+                iter_target=mb.cpp_name,
+            )
+
+        if mname in ("end", "cend"):
+            return sz_lval, CppTypeSpec(
+                kind="map_iter",
+                flow_type="Integer",
+                key_type=key_spec,
+                val_type=val_spec,
+                iter_target=mb.cpp_name,
+            )
+
+        if mname in ("insert", "emplace") and arg_nodes:
+            if mname == "emplace" and len(arg_nodes) >= 2:
+                k_expr, _ = self._lower_expr(arg_nodes[0], ctx, pre)
+                v_expr, _ = self._lower_expr(arg_nodes[1], ctx, pre)
+            else:
+                kv = self._extract_pair_exprs(arg_nodes[0], ctx, pre)
+                if kv is None:
+                    self.warnings.error(
+                        f"Unsupported argument '{node_text(arg_nodes[0]).strip()}' in map.{mname}().",
+                        call_node or arg_nodes[0],
+                    )
+                    return None, CppTypeSpec("void", "None")
+                k_expr, v_expr = kv
+            k_tmp = ctx.declare_temp("mapKey", kt, pre)
+            pre.append(FprgAssign(variable=k_tmp, expression=k_expr))
+            self.needed_map_find.add(kt)
+            find_fn = self.map_find_names[kt]
+            set_fn = self._get_map_set_helper(kt, vt, mb.type_spec.is_ordered_map)
+            pre.append(FprgIf(
+                expression=f"{find_fn}({keys_arr}, {sz_lval}, {k_tmp}) = -1",
+                then_branch=[
+                    FprgAssign(
+                        variable=sz_lval,
+                        expression=f"{set_fn}({keys_arr}, {vals_arr}, {sz_lval}, {k_tmp}, {v_expr})",
+                    )
+                ],
+                else_branch=[],
+            ))
+            return None, CppTypeSpec("void", "None")
+
+        if mname == "insert_or_assign" and len(arg_nodes) >= 2:
+            k_expr, _ = self._lower_expr(arg_nodes[0], ctx, pre)
+            v_expr, _ = self._lower_expr(arg_nodes[1], ctx, pre)
+            set_fn = self._get_map_set_helper(kt, vt, mb.type_spec.is_ordered_map)
+            pre.append(FprgAssign(
+                variable=sz_lval,
+                expression=f"{set_fn}({keys_arr}, {vals_arr}, {sz_lval}, {k_expr}, {v_expr})",
+            ))
+            return None, CppTypeSpec("void", "None")
+
+        if mname == "erase" and arg_nodes:
+            arg_expr, arg_spec = self._lower_expr(arg_nodes[0], ctx, pre)
+            old_sz = ctx.declare_temp("oldMapSz", "Integer", pre)
+            pre.append(FprgAssign(variable=old_sz, expression=sz_lval))
+            if arg_spec.kind == "map_iter":
+                self.needed_map_erase_at.add((kt, vt))
+                erase_fn = self.map_erase_at_names[(kt, vt)]
+            else:
+                self.needed_map_erase.add((kt, vt))
+                erase_fn = self.map_erase_names[(kt, vt)]
+            pre.append(FprgAssign(
+                variable=sz_lval,
+                expression=f"{erase_fn}({keys_arr}, {vals_arr}, {sz_lval}, {arg_expr})",
+            ))
+            return f"({old_sz} - {sz_lval})", CppTypeSpec("scalar", "Integer")
+
+        self.warnings.error(f"std::map method '{mname}()' is not supported yet in Flowgorithm.", call_node)
+        return None, CppTypeSpec("void", "None")
 
     def _handle_vector_method(
         self,
@@ -2588,6 +3831,7 @@ class CppToFlowgorithmMapper:
         arg_nodes: List[Any],
         ctx: FunctionContext,
         pre: List[FprgStmt],
+        call_node: Any = None,
     ) -> Tuple[Optional[str], CppTypeSpec]:
         sz_lval = f"{vb.size_var_name}[0]" if vb.size_is_ref_array else vb.size_var_name
         elem_spec = vb.type_spec.elem_type or CppTypeSpec("scalar", vb.type_spec.flow_type)
@@ -2638,8 +3882,8 @@ class CppToFlowgorithmMapper:
         if mname == "reserve":
             return None, CppTypeSpec("void", "None")
 
-        self.warnings.warn(f"std::vector method '{mname}()' is not supported in Flowgorithm.")
-        return "0", CppTypeSpec("scalar", "Integer")
+        self.warnings.error(f"std::vector method '{mname}()' is not supported yet in Flowgorithm.", call_node)
+        return None, CppTypeSpec("void", "None")
 
     def _build_ctor_call_expr(self, cname: str, arg_nodes: List[Any], ctx: FunctionContext, pre: List[FprgStmt]) -> str:
         cdef = self.unit.classes[cname]
@@ -2662,6 +3906,26 @@ class CppToFlowgorithmMapper:
         out_args: List[str] = []
         for idx, p in enumerate(target_fn.params):
             a_node = arg_nodes[idx] if idx < len(arg_nodes) else p.default_node
+            if p.type_spec.kind == "map":
+                mname = node_text(a_node).strip() if a_node is not None else ""
+                mb = ctx.lookup(mname)
+                if mb is not None and mb.type_spec.kind == "map":
+                    out_args.append(mb.flow_name)
+                    out_args.append(mb.val_array_name)
+                    if p.type_spec.is_ref and not p.type_spec.is_const:
+                        if mb.size_is_ref_array:
+                            out_args.append(mb.size_var_name)
+                        else:
+                            if not mb.size_box_name:
+                                mb.size_box_name = ctx.declare_temp(
+                                    f"{mb.flow_name}SizeBox", "Integer", pre, is_array=True, size_expr="1"
+                                )
+                            pre.append(FprgAssign(variable=f"{mb.size_box_name}[0]", expression=mb.size_var_name))
+                            out_args.append(mb.size_box_name)
+                            post.append(FprgAssign(variable=mb.size_var_name, expression=f"{mb.size_box_name}[0]"))
+                    else:
+                        out_args.append(f"{mb.size_var_name}[0]" if mb.size_is_ref_array else mb.size_var_name)
+                    continue
             if p.type_spec.kind == "vector":
                 vname = node_text(a_node).strip() if a_node is not None else ""
                 vb = ctx.lookup(vname)
@@ -2727,6 +3991,24 @@ class CppToFlowgorithmMapper:
             return f"ToReal({args[0][0]})", CppTypeSpec("scalar", "Real")
         if fn_base == "rand" and len(args) == 0:
             return "Random(32768)", CppTypeSpec("scalar", "Integer")
+        if fn_base == "min" and len(args) == 2:
+            res_ft = "Real" if (args[0][1].flow_type == "Real" or args[1][1].flow_type == "Real") else args[0][1].flow_type
+            tmp = ctx.declare_temp("minVal", res_ft, pre)
+            pre.append(FprgIf(
+                expression=f"({args[0][0]}) <= ({args[1][0]})",
+                then_branch=[FprgAssign(variable=tmp, expression=args[0][0])],
+                else_branch=[FprgAssign(variable=tmp, expression=args[1][0])],
+            ))
+            return tmp, CppTypeSpec("scalar", res_ft)
+        if fn_base == "max" and len(args) == 2:
+            res_ft = "Real" if (args[0][1].flow_type == "Real" or args[1][1].flow_type == "Real") else args[0][1].flow_type
+            tmp = ctx.declare_temp("maxVal", res_ft, pre)
+            pre.append(FprgIf(
+                expression=f"({args[0][0]}) >= ({args[1][0]})",
+                then_branch=[FprgAssign(variable=tmp, expression=args[0][0])],
+                else_branch=[FprgAssign(variable=tmp, expression=args[1][0])],
+            ))
+            return tmp, CppTypeSpec("scalar", res_ft)
         return None
 
     def _is_type_cast(self, node: Any) -> bool:
@@ -2811,6 +4093,426 @@ class CppToFlowgorithmMapper:
             ],
         )
 
+    def _new_helper_scope(self) -> IdentifierScope:
+        return IdentifierScope(forbidden_lower=self.all_fn_names_lower)
+
+    def _build_map_find_helper(self, kt: str) -> FprgFunction:
+        sc = self._new_helper_scope()
+        hname = self.map_find_names[kt]
+        p_keys = sc.allocate("keys")
+        p_size = sc.allocate("curSize")
+        p_key = sc.allocate("targetKey")
+        v_res = sc.allocate("foundIdx")
+        v_i = sc.allocate("i")
+        return FprgFunction(
+            name=hname,
+            return_type="Integer",
+            return_variable=v_res,
+            parameters=[
+                FprgParam(name=p_keys, param_type=kt, is_array=True),
+                FprgParam(name=p_size, param_type="Integer", is_array=False),
+                FprgParam(name=p_key, param_type=kt, is_array=False),
+            ],
+            body=[
+                FprgComment(text=f"Map linear key lookup helper ({kt}) -> index or -1"),
+                FprgDeclare(name=v_res, var_type="Integer"),
+                FprgDeclare(name=v_i, var_type="Integer"),
+                FprgAssign(variable=v_res, expression="-1"),
+                FprgAssign(variable=v_i, expression="0"),
+                FprgWhile(
+                    expression=f"{v_i} < {p_size} AND {v_res} = -1",
+                    body=[
+                        FprgIf(
+                            expression=f"{p_keys}[{v_i}] = {p_key}",
+                            then_branch=[FprgAssign(variable=v_res, expression=v_i)],
+                            else_branch=[FprgAssign(variable=v_i, expression=f"{v_i} + 1")],
+                        )
+                    ],
+                ),
+            ],
+        )
+
+    def _build_map_find_iter_helper(self, kt: str) -> FprgFunction:
+        sc = self._new_helper_scope()
+        hname = self.map_find_iter_names[kt]
+        p_keys = sc.allocate("keys")
+        p_size = sc.allocate("curSize")
+        p_key = sc.allocate("targetKey")
+        v_res = sc.allocate("foundIdx")
+        v_i = sc.allocate("i")
+        return FprgFunction(
+            name=hname,
+            return_type="Integer",
+            return_variable=v_res,
+            parameters=[
+                FprgParam(name=p_keys, param_type=kt, is_array=True),
+                FprgParam(name=p_size, param_type="Integer", is_array=False),
+                FprgParam(name=p_key, param_type=kt, is_array=False),
+            ],
+            body=[
+                FprgComment(text=f"Map find iterator helper ({kt}) -> index or curSize (end)"),
+                FprgDeclare(name=v_res, var_type="Integer"),
+                FprgDeclare(name=v_i, var_type="Integer"),
+                FprgAssign(variable=v_res, expression=p_size),
+                FprgAssign(variable=v_i, expression="0"),
+                FprgWhile(
+                    expression=f"{v_i} < {p_size} AND {v_res} = {p_size}",
+                    body=[
+                        FprgIf(
+                            expression=f"{p_keys}[{v_i}] = {p_key}",
+                            then_branch=[FprgAssign(variable=v_res, expression=v_i)],
+                            else_branch=[FprgAssign(variable=v_i, expression=f"{v_i} + 1")],
+                        )
+                    ],
+                ),
+            ],
+        )
+
+    def _build_map_count_helper(self, kt: str) -> FprgFunction:
+        sc = self._new_helper_scope()
+        hname = self.map_count_names[kt]
+        p_keys = sc.allocate("keys")
+        p_size = sc.allocate("curSize")
+        p_key = sc.allocate("targetKey")
+        v_res = sc.allocate("cnt")
+        v_i = sc.allocate("i")
+        return FprgFunction(
+            name=hname,
+            return_type="Integer",
+            return_variable=v_res,
+            parameters=[
+                FprgParam(name=p_keys, param_type=kt, is_array=True),
+                FprgParam(name=p_size, param_type="Integer", is_array=False),
+                FprgParam(name=p_key, param_type=kt, is_array=False),
+            ],
+            body=[
+                FprgComment(text=f"Map count helper ({kt}) -> 1 if key exists else 0"),
+                FprgDeclare(name=v_res, var_type="Integer"),
+                FprgDeclare(name=v_i, var_type="Integer"),
+                FprgAssign(variable=v_res, expression="0"),
+                FprgAssign(variable=v_i, expression="0"),
+                FprgWhile(
+                    expression=f"{v_i} < {p_size} AND {v_res} = 0",
+                    body=[
+                        FprgIf(
+                            expression=f"{p_keys}[{v_i}] = {p_key}",
+                            then_branch=[FprgAssign(variable=v_res, expression="1")],
+                            else_branch=[FprgAssign(variable=v_i, expression=f"{v_i} + 1")],
+                        )
+                    ],
+                ),
+            ],
+        )
+
+    def _build_map_get_helper(self, kt: str, vt: str) -> FprgFunction:
+        sc = self._new_helper_scope()
+        hname = self.map_get_names[(kt, vt)]
+        p_keys = sc.allocate("keys")
+        p_vals = sc.allocate("vals")
+        p_size = sc.allocate("curSize")
+        p_key = sc.allocate("targetKey")
+        v_res = sc.allocate("resVal")
+        v_found = sc.allocate("found")
+        v_i = sc.allocate("i")
+        default_lit = CppTypeSpec("scalar", vt).default_literal()
+        return FprgFunction(
+            name=hname,
+            return_type=vt,
+            return_variable=v_res,
+            parameters=[
+                FprgParam(name=p_keys, param_type=kt, is_array=True),
+                FprgParam(name=p_vals, param_type=vt, is_array=True),
+                FprgParam(name=p_size, param_type="Integer", is_array=False),
+                FprgParam(name=p_key, param_type=kt, is_array=False),
+            ],
+            body=[
+                FprgComment(text=f"Map lookup helper ({kt} -> {vt}) returning default if absent"),
+                FprgDeclare(name=v_res, var_type=vt),
+                FprgDeclare(name=v_found, var_type="Boolean"),
+                FprgDeclare(name=v_i, var_type="Integer"),
+                FprgAssign(variable=v_res, expression=default_lit),
+                FprgAssign(variable=v_found, expression="false"),
+                FprgAssign(variable=v_i, expression="0"),
+                FprgWhile(
+                    expression=f"{v_i} < {p_size} AND NOT {v_found}",
+                    body=[
+                        FprgIf(
+                            expression=f"{p_keys}[{v_i}] = {p_key}",
+                            then_branch=[
+                                FprgAssign(variable=v_res, expression=f"{p_vals}[{v_i}]"),
+                                FprgAssign(variable=v_found, expression="true"),
+                            ],
+                            else_branch=[FprgAssign(variable=v_i, expression=f"{v_i} + 1")],
+                        )
+                    ],
+                ),
+            ],
+        )
+
+    def _build_map_set_helper(self, kt: str, vt: str, ordered: bool) -> FprgFunction:
+        sc = self._new_helper_scope()
+        hname = self.map_set_ord_names[(kt, vt)] if ordered else self.map_set_names[(kt, vt)]
+        p_keys = sc.allocate("keys")
+        p_vals = sc.allocate("vals")
+        p_size = sc.allocate("curSize")
+        p_key = sc.allocate("newKey")
+        p_val = sc.allocate("newVal")
+        v_next = sc.allocate("nextSize")
+        v_idx = sc.allocate("foundIdx")
+        v_i = sc.allocate("i")
+
+        body: List[FprgStmt] = [
+            FprgComment(text=f"{'Ordered ' if ordered else 'Unordered '}map upsert helper ({kt} -> {vt})"),
+            FprgDeclare(name=v_next, var_type="Integer"),
+            FprgDeclare(name=v_idx, var_type="Integer"),
+            FprgDeclare(name=v_i, var_type="Integer"),
+            FprgAssign(variable=v_idx, expression="-1"),
+            FprgAssign(variable=v_i, expression="0"),
+            FprgWhile(
+                expression=f"{v_i} < {p_size} AND {v_idx} = -1",
+                body=[
+                    FprgIf(
+                        expression=f"{p_keys}[{v_i}] = {p_key}",
+                        then_branch=[FprgAssign(variable=v_idx, expression=v_i)],
+                        else_branch=[FprgAssign(variable=v_i, expression=f"{v_i} + 1")],
+                    )
+                ],
+            ),
+        ]
+
+        if not ordered:
+            insert_branch: List[FprgStmt] = [
+                FprgIf(
+                    expression=f"{p_size} < Size({p_keys})",
+                    then_branch=[
+                        FprgAssign(variable=f"{p_keys}[{p_size}]", expression=p_key),
+                        FprgAssign(variable=f"{p_vals}[{p_size}]", expression=p_val),
+                        FprgAssign(variable=v_next, expression=f"{p_size} + 1"),
+                    ],
+                    else_branch=[
+                        FprgOutput(
+                            expression=f'"[Map Capacity Overflow] Increase --map-capacity (" & ToString(Size({p_keys})) & ")"',
+                            newline=True,
+                        ),
+                        FprgAssign(variable=v_next, expression=p_size),
+                    ],
+                )
+            ]
+        else:
+            v_pos = sc.allocate("insertPos")
+            v_j = sc.allocate("shiftIdx")
+            v_done = sc.allocate("posFound")
+            body.append(FprgDeclare(name=v_pos, var_type="Integer"))
+            body.append(FprgDeclare(name=v_j, var_type="Integer"))
+            body.append(FprgDeclare(name=v_done, var_type="Boolean"))
+            insert_branch = [
+                FprgIf(
+                    expression=f"{p_size} < Size({p_keys})",
+                    then_branch=[
+                        FprgAssign(variable=v_pos, expression=p_size),
+                        FprgAssign(variable=v_done, expression="false"),
+                        FprgAssign(variable=v_i, expression="0"),
+                        FprgWhile(
+                            expression=f"{v_i} < {p_size} AND NOT {v_done}",
+                            body=[
+                                FprgIf(
+                                    expression=f"{p_key} < {p_keys}[{v_i}]",
+                                    then_branch=[
+                                        FprgAssign(variable=v_pos, expression=v_i),
+                                        FprgAssign(variable=v_done, expression="true"),
+                                    ],
+                                    else_branch=[FprgAssign(variable=v_i, expression=f"{v_i} + 1")],
+                                )
+                            ],
+                        ),
+                        FprgFor(
+                            variable=v_j,
+                            start=p_size,
+                            end=f"{v_pos} + 1",
+                            direction="dec",
+                            step="1",
+                            body=[
+                                FprgAssign(variable=f"{p_keys}[{v_j}]", expression=f"{p_keys}[{v_j} - 1]"),
+                                FprgAssign(variable=f"{p_vals}[{v_j}]", expression=f"{p_vals}[{v_j} - 1]"),
+                            ],
+                        ),
+                        FprgAssign(variable=f"{p_keys}[{v_pos}]", expression=p_key),
+                        FprgAssign(variable=f"{p_vals}[{v_pos}]", expression=p_val),
+                        FprgAssign(variable=v_next, expression=f"{p_size} + 1"),
+                    ],
+                    else_branch=[
+                        FprgOutput(
+                            expression=f'"[Map Capacity Overflow] Increase --map-capacity (" & ToString(Size({p_keys})) & ")"',
+                            newline=True,
+                        ),
+                        FprgAssign(variable=v_next, expression=p_size),
+                    ],
+                )
+            ]
+
+        body.append(FprgIf(
+            expression=f"{v_idx} <> -1",
+            then_branch=[
+                FprgAssign(variable=f"{p_vals}[{v_idx}]", expression=p_val),
+                FprgAssign(variable=v_next, expression=p_size),
+            ],
+            else_branch=insert_branch,
+        ))
+
+        return FprgFunction(
+            name=hname,
+            return_type="Integer",
+            return_variable=v_next,
+            parameters=[
+                FprgParam(name=p_keys, param_type=kt, is_array=True),
+                FprgParam(name=p_vals, param_type=vt, is_array=True),
+                FprgParam(name=p_size, param_type="Integer", is_array=False),
+                FprgParam(name=p_key, param_type=kt, is_array=False),
+                FprgParam(name=p_val, param_type=vt, is_array=False),
+            ],
+            body=body,
+        )
+
+    def _build_map_erase_helper(self, kt: str, vt: str) -> FprgFunction:
+        sc = self._new_helper_scope()
+        hname = self.map_erase_names[(kt, vt)]
+        p_keys = sc.allocate("keys")
+        p_vals = sc.allocate("vals")
+        p_size = sc.allocate("curSize")
+        p_key = sc.allocate("targetKey")
+        v_next = sc.allocate("nextSize")
+        v_idx = sc.allocate("foundIdx")
+        v_i = sc.allocate("i")
+        return FprgFunction(
+            name=hname,
+            return_type="Integer",
+            return_variable=v_next,
+            parameters=[
+                FprgParam(name=p_keys, param_type=kt, is_array=True),
+                FprgParam(name=p_vals, param_type=vt, is_array=True),
+                FprgParam(name=p_size, param_type="Integer", is_array=False),
+                FprgParam(name=p_key, param_type=kt, is_array=False),
+            ],
+            body=[
+                FprgComment(text=f"Map erase-by-key helper ({kt} -> {vt})"),
+                FprgDeclare(name=v_next, var_type="Integer"),
+                FprgDeclare(name=v_idx, var_type="Integer"),
+                FprgDeclare(name=v_i, var_type="Integer"),
+                FprgAssign(variable=v_idx, expression="-1"),
+                FprgAssign(variable=v_i, expression="0"),
+                FprgWhile(
+                    expression=f"{v_i} < {p_size} AND {v_idx} = -1",
+                    body=[
+                        FprgIf(
+                            expression=f"{p_keys}[{v_i}] = {p_key}",
+                            then_branch=[FprgAssign(variable=v_idx, expression=v_i)],
+                            else_branch=[FprgAssign(variable=v_i, expression=f"{v_i} + 1")],
+                        )
+                    ],
+                ),
+                FprgIf(
+                    expression=f"{v_idx} <> -1",
+                    then_branch=[
+                        FprgFor(
+                            variable=v_i,
+                            start=v_idx,
+                            end=f"{p_size} - 2",
+                            direction="inc",
+                            step="1",
+                            body=[
+                                FprgAssign(variable=f"{p_keys}[{v_i}]", expression=f"{p_keys}[{v_i} + 1]"),
+                                FprgAssign(variable=f"{p_vals}[{v_i}]", expression=f"{p_vals}[{v_i} + 1]"),
+                            ],
+                        ),
+                        FprgAssign(variable=v_next, expression=f"{p_size} - 1"),
+                    ],
+                    else_branch=[FprgAssign(variable=v_next, expression=p_size)],
+                ),
+            ],
+        )
+
+    def _build_map_erase_at_helper(self, kt: str, vt: str) -> FprgFunction:
+        sc = self._new_helper_scope()
+        hname = self.map_erase_at_names[(kt, vt)]
+        p_keys = sc.allocate("keys")
+        p_vals = sc.allocate("vals")
+        p_size = sc.allocate("curSize")
+        p_idx = sc.allocate("targetIdx")
+        v_next = sc.allocate("nextSize")
+        v_i = sc.allocate("i")
+        return FprgFunction(
+            name=hname,
+            return_type="Integer",
+            return_variable=v_next,
+            parameters=[
+                FprgParam(name=p_keys, param_type=kt, is_array=True),
+                FprgParam(name=p_vals, param_type=vt, is_array=True),
+                FprgParam(name=p_size, param_type="Integer", is_array=False),
+                FprgParam(name=p_idx, param_type="Integer", is_array=False),
+            ],
+            body=[
+                FprgComment(text=f"Map erase-by-iterator helper ({kt} -> {vt})"),
+                FprgDeclare(name=v_next, var_type="Integer"),
+                FprgDeclare(name=v_i, var_type="Integer"),
+                FprgIf(
+                    expression=f"{p_idx} >= 0 AND {p_idx} < {p_size}",
+                    then_branch=[
+                        FprgFor(
+                            variable=v_i,
+                            start=p_idx,
+                            end=f"{p_size} - 2",
+                            direction="inc",
+                            step="1",
+                            body=[
+                                FprgAssign(variable=f"{p_keys}[{v_i}]", expression=f"{p_keys}[{v_i} + 1]"),
+                                FprgAssign(variable=f"{p_vals}[{v_i}]", expression=f"{p_vals}[{v_i} + 1]"),
+                            ],
+                        ),
+                        FprgAssign(variable=v_next, expression=f"{p_size} - 1"),
+                    ],
+                    else_branch=[FprgAssign(variable=v_next, expression=p_size)],
+                ),
+            ],
+        )
+
+    def _build_str_set_char_helper(self) -> FprgFunction:
+        sc = self._new_helper_scope()
+        p_str = sc.allocate("srcStr")
+        p_idx = sc.allocate("targetIdx")
+        p_ch = sc.allocate("newCh")
+        v_res = sc.allocate("outStr")
+        v_i = sc.allocate("i")
+        return FprgFunction(
+            name=self.str_set_char_name,
+            return_type="String",
+            return_variable=v_res,
+            parameters=[
+                FprgParam(name=p_str, param_type="String", is_array=False),
+                FprgParam(name=p_idx, param_type="Integer", is_array=False),
+                FprgParam(name=p_ch, param_type="String", is_array=False),
+            ],
+            body=[
+                FprgComment(text="Replace single character at targetIdx in a String"),
+                FprgDeclare(name=v_res, var_type="String"),
+                FprgDeclare(name=v_i, var_type="Integer"),
+                FprgAssign(variable=v_res, expression='""'),
+                FprgFor(
+                    variable=v_i,
+                    start="0",
+                    end=f"Len({p_str}) - 1",
+                    direction="inc",
+                    step="1",
+                    body=[
+                        FprgIf(
+                            expression=f"{v_i} = {p_idx}",
+                            then_branch=[FprgAssign(variable=v_res, expression=f"{v_res} & {p_ch}")],
+                            else_branch=[FprgAssign(variable=v_res, expression=f"{v_res} & Char({p_str}, {v_i})")],
+                        )
+                    ],
+                ),
+            ],
+        )
+
     @staticmethod
     def _resolve_overload(candidates: List[CppFuncDef], arg_count: int) -> Optional[CppFuncDef]:
         if not candidates:
@@ -2826,7 +4528,7 @@ class CppToFlowgorithmMapper:
         if indices_n is not None:
             if indices_n.type == "subscript_argument_list" and indices_n.named_children:
                 if len(indices_n.named_children) > 1:
-                    self.warnings.warn("Multi-dimensional subscript a[i, j] is not supported in Flowgorithm.", sub_node)
+                    self.warnings.error("Multi-dimensional subscript a[i, j] is not supported yet in Flowgorithm.", sub_node)
                 return self._lower_expr(indices_n.named_children[0], ctx, pre)[0]
             return self._lower_expr(indices_n, ctx, pre)[0]
         idx_n = sub_node.child_by_field_name("index")
@@ -2927,7 +4629,7 @@ class CppToFlowgorithmMapper:
             return False
         return node.type == "return_statement" or any(self._contains_return(ch) for ch in node.named_children)
 
-    def _scan_loop_jumps(self, node: Any) -> Tuple[bool, bool, bool]:
+    def _scan_loop_jumps(self, node: Any, treat_return_as_continue: bool = False) -> Tuple[bool, bool, bool]:
         has_b, has_c, has_r = False, False, False
 
         def walk(n: Any, in_switch: bool) -> None:
@@ -2936,7 +4638,10 @@ class CppToFlowgorithmMapper:
                 return
             t = n.type
             if t == "return_statement":
-                has_r = True
+                if treat_return_as_continue:
+                    has_c = True
+                else:
+                    has_r = True
                 return
             if t == "break_statement":
                 if not in_switch:
@@ -2947,7 +4652,10 @@ class CppToFlowgorithmMapper:
                 return
             if t in ("while_statement", "do_statement", "for_statement", "for_range_loop"):
                 if self._contains_return(n):
-                    has_r = True
+                    if treat_return_as_continue:
+                        has_c = True
+                    else:
+                        has_r = True
                 return
             if t == "switch_statement":
                 for ch in n.named_children:
@@ -3279,29 +4987,35 @@ def convert_cpp_ast_to_fprg_xml(
     program_name: str = "ConvertedProgram",
     max_objects: int = 128,
     vector_capacity: int = 128,
+    map_capacity: int = 128,
     fileversion: str = "4.2",
-) -> Tuple[str, List[DiagnosticWarning]]:
+    allow_unsupported: bool = False,
+) -> Tuple[str, List[Diagnostic]]:
     """Convert a parsed tree-sitter C++ root AST node into validated .fprg XML."""
-    warnings = WarningCollector()
-    extractor = CppAstExtractor(warnings)
+    diagnostics = DiagnosticCollector()
+    extractor = CppAstExtractor(diagnostics)
     unit = extractor.extract(root_node)
 
     mapper = CppToFlowgorithmMapper(
         unit=unit,
-        warnings=warnings,
+        warnings=diagnostics,
         program_name=program_name,
         max_objects=max_objects,
         vector_capacity=vector_capacity,
+        map_capacity=map_capacity,
     )
     program = mapper.build_program()
     program.fileversion = fileversion
+
+    if diagnostics.errors and not allow_unsupported:
+        raise UnsupportedFeatureError(diagnostics.errors, diagnostics.warnings)
 
     writer = FprgXmlWriter()
     xml_output = writer.to_xml_string(program)
 
     validator = FprgValidator()
     validator.validate(xml_output)
-    return xml_output, warnings.warnings
+    return xml_output, diagnostics.diagnostics
 
 
 def convert_cpp_file(
@@ -3309,23 +5023,27 @@ def convert_cpp_file(
     output_path: Path,
     max_objects: int = 128,
     vector_capacity: int = 128,
+    map_capacity: int = 128,
     fileversion: str = "4.2",
-) -> List[DiagnosticWarning]:
+    allow_unsupported: bool = False,
+) -> List[Diagnostic]:
     """Parse a .cpp file, convert to Flowgorithm XML, validate, and save."""
     source_bytes = input_path.read_bytes()
     tree = parse_cpp_with_treesitter(source_bytes)
     prog_name = to_camel_identifier(input_path.stem, fallback="Program")
 
-    xml_output, warnings = convert_cpp_ast_to_fprg_xml(
+    xml_output, diagnostics = convert_cpp_ast_to_fprg_xml(
         root_node=tree.root_node,
         program_name=prog_name,
         max_objects=max_objects,
         vector_capacity=vector_capacity,
+        map_capacity=map_capacity,
         fileversion=fileversion,
+        allow_unsupported=allow_unsupported,
     )
     output_path.parent.mkdir(parents=True, exist_ok=True)
     output_path.write_text(xml_output, encoding="utf-8")
-    return warnings
+    return diagnostics
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -3348,10 +5066,21 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Initial capacity allocated for std::vector backing arrays (default: 128)",
     )
     parser.add_argument(
+        "--map-capacity",
+        type=int,
+        default=128,
+        help="Initial capacity allocated for std::map / std::unordered_map backing arrays (default: 128)",
+    )
+    parser.add_argument(
         "--file-version",
         type=str,
         default="4.2",
         help="Flowgorithm XML fileversion attribute (default: 4.2)",
+    )
+    parser.add_argument(
+        "--best-effort",
+        action="store_true",
+        help="Continue writing .fprg even if unsupported C++ features are reported as [ERROR].",
     )
     return parser
 
@@ -3363,26 +5092,43 @@ def main(argv: Optional[List[str]] = None) -> int:
     if not args.input.is_file():
         print(f"[ERROR] Input file not found: {args.input}", file=sys.stderr)
         return 1
-    if args.max_objects < 1 or args.vector_capacity < 1:
-        print("[ERROR] --max-objects and --vector-capacity must be >= 1.", file=sys.stderr)
+    if args.max_objects < 1 or args.vector_capacity < 1 or args.map_capacity < 1:
+        print("[ERROR] --max-objects, --vector-capacity, and --map-capacity must be >= 1.", file=sys.stderr)
         return 1
 
     try:
-        warnings = convert_cpp_file(
+        diagnostics = convert_cpp_file(
             input_path=args.input,
             output_path=args.output,
             max_objects=args.max_objects,
             vector_capacity=args.vector_capacity,
+            map_capacity=args.map_capacity,
             fileversion=args.file_version,
+            allow_unsupported=args.best_effort,
         )
+    except UnsupportedFeatureError as exc:
+        for d in exc.errors:
+            print(d.format(), file=sys.stderr)
+        for w in exc.warnings:
+            print(w.format(), file=sys.stderr)
+        print(
+            f"Conversion aborted: {len(exc.errors)} unsupported C++ feature(s) found.",
+            file=sys.stderr,
+        )
+        return 1
     except (RuntimeError, FprgValidationError, OSError) as exc:
         print(f"[ERROR] {exc}", file=sys.stderr)
         return 1
 
-    for w in warnings:
-        print(w.format(), file=sys.stderr)
+    for d in diagnostics:
+        print(d.format(), file=sys.stderr)
 
-    print(f"Successfully converted '{args.input}' -> '{args.output}' ({len(warnings)} warning(s)).")
+    err_count = sum(1 for d in diagnostics if d.severity == "ERROR")
+    warn_count = sum(1 for d in diagnostics if d.severity == "WARNING")
+    print(
+        f"Successfully converted '{args.input}' -> '{args.output}' "
+        f"({err_count} error(s), {warn_count} warning(s))."
+    )
     return 0
 
 
