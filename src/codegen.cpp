@@ -30,5 +30,5 @@ void CodeGen::generate() {
         generateInstruction(inst);
     }
     std::println("Output binary:");
-    std::println("{}", m_output);
+    std::println("0x{}", m_output);
 }
