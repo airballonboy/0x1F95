@@ -88,22 +88,30 @@ const std::map<std::string, InstData> INST_NO_OPERAND = {
     {"RZ", {None, None, 1, 0xC8}},
     {"STC", {None, None, 1, 0x37}},
     {"XCHG", {None, None, 1, 0xEB}},
-    {"XTHL", {None, None, 1, 0xE3}},
+    {"XTHL", {None, None, 1, 0xE3}}
+};
     // -------- 1-BYTE instructions with one register --------
-    {"ADC", {Reg, None, 1, 0x88}},
-    {"ADD", {Reg, None, 1, 0x80}},
-    {"ANA", {Reg, None, 1, 0xA0}},
-    {"CMP", {Reg, None, 1, 0xB8}},
-    {"DCR", {Reg, None, 1, 0x05}},
-    {"INR", {Reg, None, 1, 0x04}},
-    {"ORA", {Reg, None, 1, 0xB0}},
-    {"SBB", {Reg, None, 1, 0x98}},
-    {"SUB", {Reg, None, 1, 0x90}},
-    {"XRA", {Reg, None, 1, 0xA8}},
+    const std::map<std::string, InstData> INST_ONE_REG = {
+        {"ADC", {Reg, None, 1, 0x88}},
+        {"ADD", {Reg, None, 1, 0x80}},
+        {"ANA", {Reg, None, 1, 0xA0}},
+        {"CMP", {Reg, None, 1, 0xB8}},
+        {"DCR", {Reg, None, 1, 0x05}},
+        {"INR", {Reg, None, 1, 0x04}},
+        {"ORA", {Reg, None, 1, 0xB0}},
+        {"SBB", {Reg, None, 1, 0x98}},
+        {"SUB", {Reg, None, 1, 0x90}},
+        {"XRA", {Reg, None, 1, 0xA8}}
+};
     // -------- 1-BYTE instructions with two registers --------
-    {"MOV", {Reg, Reg, 1, 0x40}},
-    // -------- 1-BYTE instructions with one register pair --------
-    {"INX", {Rp, None, 1, 0x03}},
+    const std::map<std::string, InstData> INST_TWO_REG = {
+        {"MOV", {Reg, Reg, 1, 0x40}}
+    };
+
+    // -------- TODO: REST OF INSTRUCTIONS --------
+
+    const std::map<std::string, InstData> TODO_REMOVE_LATER{
+        {"INX", {Rp, None, 1, 0x03}},
     {"DCX", {Rp, None, 1, 0x0B}},
     {"DAD", {Rp, None, 1, 0x09}},
     // -------- one Rp but with exceptions --------
@@ -125,18 +133,4 @@ const std::map<std::string, InstData> INST_NO_OPERAND = {
     {"CPI",  {imm8, None, 2, 0xFE}},
     {"IN",   {imm8, None, 2, 0xDB}},
     {"OUT",  {imm8, None, 2, 0xD3}},
-
-    // -------- 3-BYTE instructions with one register pair --------
-
-
-
-
 };
-
-
-// MOV > 01 DDD SSS (ENCODING PATTERN)
-
-
-
-
-
