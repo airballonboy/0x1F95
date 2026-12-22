@@ -31,9 +31,9 @@ Instruction Parser::parseInstruction()
 
         m_tokenizer->getNext();
 
-        if (!m_tokenizer->expectCurrent(registers))
+        if (!REGISTERS.contains(m_tkn->string_value))
         {
-            std::println(stderr,"[Error]ExpectedRegister");
+            std::println(stderr,"[Error] Expected a Register");
             exit(1);
         }
         instObj.lhs.type=Reg;
@@ -53,9 +53,9 @@ Instruction Parser::parseInstruction()
         // check for the first register
         m_tokenizer->getNext();
 
-        if (!m_tokenizer->expectCurrent(registers))
+        if (!REGISTERS.contains(m_tkn->string_value))
         {
-            std::println(stedrr,"[Error]ExpectedFirstRegister");
+            std::println(stderr,"[Error] Expected a Register");
             exit(1);
         }
         instObj.lhs.type=Reg;
@@ -65,16 +65,16 @@ Instruction Parser::parseInstruction()
 
         if (!m_tokenizer->expectCurrent(TokenType::Comma))
         {
-            std::println(stedrr,"[Error]ExpectedComma");
+            std::println(stderr,"[Error] Expected a Comma");
             exit(1);
         }
 
         // check for the second register
         m_tokenizer->getNext();
 
-        if (!m_tokenizer->expectCurrent(registers))
+        if (!REGISTERS.contains(m_tkn->string_value))
         {
-            std::println(stedrr,"[Error]ExpectedSecondRegister");
+            std::println(stderr,"[Error] Expected a Second Register");
             exit(1);
         }
 
@@ -86,58 +86,14 @@ Instruction Parser::parseInstruction()
 
     else
     {
-        std::println(stedrr,"[Error]Instruction {} is not found yet",inst);
-        exit(1);
-       }
+    std::println(stderr,"[Error] Instruction {} is not found yet",inst);
+    exit(1);
+   }
 
-       return instObj;
-    
-
-    }
-
-
-
-
-
-
-
-
-
-
-
-}
-Program Parser::parse() {
-    Program program;
-    while (m_tkn->type != TokenType::EndOfFile) {
-        if (is_instruction(*m_tkn)) {
-            parseInstruction();
-        } else if (m_tkn->type == TokenType::ID) {
-            if (!m_tokenizer->getAndExpectNext(TokenType::Colon))
-                std::println("Expected Token `:` but got {}", printableToken.at(m_tkn->type));
-            program.insts.push_back(Instruction(InstType::Label));
-            m_tokenizer->getNext();
-        } else {
-            std::println(stderr, "[Error] Unknown Top-Level Token of type `{}`", printableToken.at(m_tkn->type));
-            exit(1);
-        }
-    }
-    return program;
+   return instObj;
 }
 
 
-    }
-
-
-
-
-
-
-
-
-
-
-
-}
 Program Parser::parse() {
     Program program;
     while (m_tkn->type != TokenType::EndOfFile) {
