@@ -80,12 +80,10 @@ Tokenizer::Tokenizer() {}
 // NOTE:
 // Lexing order should be
 //  1. Single line comments
-//  2. Multi line comments
-//  3. Strings and Chars
-//  4. Punctuation
-//  5. Identifiers but check first if it's a keyword
-//  6. Hex
-//  7. Int
+//  2. Punctuation
+//  3. Characters
+//  3. Identifiers but check first if it's a keyword
+//  4. Hex and Int
 Tokenizer::Tokenizer(const std::string& path) {
     std::string source;
     std::stringstream contents_stream;
@@ -207,22 +205,6 @@ void Tokenizer::skipSpaces() {
     }
 }
 
-void Tokenizer::pushTokensAfterCurrent(Tokenizer* l) {
-    if (l->m_tokens.back().type == TokenType::EndOfFile)
-        l->m_tokens.pop_back();
-    this->pushTokensAt(currentTokenIndex+1, l);    
-}
-void Tokenizer::pushTokensAt(size_t index, Tokenizer* l) {
-    if (index > this->m_tokens.size()) std::println(stderr, "ERROR: trying to push a vector of tokens at invalid index");
-    std::vector<Token> ts;
-    for (int i = 0; i < index; i++) ts.push_back(m_tokens[i]); 
-    if (l->m_tokens.back().type == TokenType::EndOfFile)
-        l->m_tokens.pop_back();
-    for (auto& t : l->m_tokens) ts.push_back(t); 
-    for (;index < m_tokens.size(); index++) ts.push_back(m_tokens[index]); 
-    m_tokens = ts;
-    currentToken = &m_tokens.at(currentTokenIndex);
-}
 std::vector<Token> Tokenizer::getTokens() {
     return m_tokens;
 }

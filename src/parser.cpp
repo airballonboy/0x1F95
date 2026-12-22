@@ -9,8 +9,6 @@ bool is_instruction(Token tkn) {
 
 Instruction Parser::parseInstruction()
 {
-    // TODO: add an if statment that seperates each kind of instrution and if the function accepts reg or two reg expect them from the tokenizer
-
     Instruction inst{};
     Token inst_tkn = *m_tkn;
     inst.token_type = inst_tkn.type;
@@ -85,7 +83,7 @@ Program Parser::parse() {
         } else if (m_tkn->type == TokenType::ID) {
             if (!m_tokenizer->getAndExpectNext(TokenType::Colon))
                 std::println("Expected Token `:` but got {}", printableToken.at(m_tkn->type));
-            program.insts.push_back(Instruction{InstType::Label, TokenType::ID});
+            std::println("[Warning] We don't support Labels so it will be ommited");
             m_tokenizer->getNext();
         } else {
             std::println(stderr, "[Error] Unknown Top-Level Token of type `{}`", printableToken.at(m_tkn->type));
