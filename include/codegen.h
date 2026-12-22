@@ -5,7 +5,7 @@
 class CodeGen {
 public:
     CodeGen(Program& _prog) : prog(&_prog) {};
-    void generate(std::string output_path);
+    void generate();
     void generateInstruction(Instruction inst);
     Program* prog;
 private:

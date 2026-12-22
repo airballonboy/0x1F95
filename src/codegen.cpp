@@ -1,5 +1,4 @@
 #include "codegen.h"
-#include <fstream>
 #include <print>
 
 void CodeGen::generateInstruction(Instruction inst) {
@@ -26,19 +25,10 @@ void CodeGen::generateInstruction(Instruction inst) {
         }break;
     }
 }
-void CodeGen::generate(std::string output_path) {
+void CodeGen::generate() {
     for (auto& inst : prog->insts) {
         generateInstruction(inst);
     }
+    std::println("Output binary:");
     std::println("{}", m_output);
-    // Write the output string to file
-    std::ofstream outfile(std::format("{}", output_path));
-    std::vector<uint8_t> bytes;
-    for (size_t i = 0; i < m_output.length(); i += 2) {
-        std::string byteString = m_output.substr(i, 2);
-        uint8_t byte = static_cast<uint8_t>(std::stoul(byteString, nullptr, 16));
-        bytes.push_back(byte);
-    }
-    outfile.flush();
-    outfile.close();
 }

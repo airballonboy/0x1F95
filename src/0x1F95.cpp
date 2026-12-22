@@ -4,25 +4,20 @@
 #include <print>
 #include <tokenizer.h>
 
-int main(int argc, char** argv) {
-    if (argc < 2) {
-        std::println(stderr, "[Error] no given file to assemble");
-        exit(1);
-    }
-    std::string file = argv[1];
-    Tokenizer tokenizer(file);
-    Parser parser(tokenizer);
+int main() {
+    std::string code = "";
+    do {
+        std::println("Enter an Assembly line");
+        std::cin >> code;
 
-    auto prog = parser.parse();
-    for (auto& inst : prog.insts) {
-        std::println("{}", printableToken.at(inst.token_type));
-    }
-    CodeGen codegen = CodeGen(prog);
-    codegen.generate("./output.o");
+        Tokenizer tokenizer(code);
+        Parser parser(tokenizer);
 
-    //while (!tokenizer.expectCurrent(TokenType::EndOfFile)) {
-    //    Loc loc = tokenizer.currentToken->loc;
-    //    std::println("{}:{}:{}, {}", loc.inputPath, loc.line, loc.offset, printableToken.at(tokenizer.currentToken->type));
-    //    tokenizer.getNext();
-    //}
+        auto prog = parser.parse();
+        for (auto& inst : prog.insts) {
+            std::println("{}", printableToken.at(inst.token_type));
+        }
+        CodeGen codegen = CodeGen(prog);
+        codegen.generate();
+    } while(code != "EXIT");
 }

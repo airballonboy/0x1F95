@@ -84,19 +84,11 @@ Tokenizer::Tokenizer() {}
 //  3. Characters
 //  3. Identifiers but check first if it's a keyword
 //  4. Hex and Int
-Tokenizer::Tokenizer(const std::string& path) {
-    std::string source;
-    std::stringstream contents_stream;
-    std::fstream input(path, std::ios::in);
-    contents_stream << input.rdbuf();
-    source = contents_stream.str();
-    input.flush();
-    input.close();
-    contents_stream.clear();
-    m_source = source;
-    m_filePath = path;
-    m_currentLoc.inputPath = path;
-    for(m_currentCharIndex = 0; m_currentCharIndex < source.size();) {
+Tokenizer::Tokenizer(const std::string& code) {
+    m_source = code;
+    m_filePath = "--";
+    m_currentLoc.inputPath = "--";
+    for(m_currentCharIndex = 0; m_currentCharIndex < m_source.size();) {
         // Checking Single Line Comments
         if ((std::string() + c) == ";") {
             while (c != '\n') {

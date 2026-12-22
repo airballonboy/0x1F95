@@ -7,7 +7,7 @@
 class Tokenizer {
 public:
     Tokenizer();
-    Tokenizer(const std::string& path);
+    Tokenizer(const std::string& code);
 
     void        getNext();
     bool        getAndExpectNext(TokenType tt);
