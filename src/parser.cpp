@@ -66,6 +66,54 @@ Instruction Parser::parseInstruction()
 
         // Move to to the next token
         m_tokenizer->getNext();
+    // 4) Instructions with Immediate
+    } else if (INST_IMMEDIATE.contains(inst_tkn.type)) {
+        inst.type = InstType::Imm;
+
+        inst.lhs.type = imm8;
+
+        // check for the immediate
+        m_tokenizer->getNext();
+        if (m_tkn->type != TokenType::IntLit) {
+            std::println(stderr,"[Error] Expected a Int Literal");
+            exit(1);
+        }
+        inst.lhs.int_value = m_tkn->int_value;
+        // Move to to the next token
+        m_tokenizer->getNext();
+
+    // 5) Instructions with Register Immediate
+    } else if (INST_REG_IMM.contains(inst_tkn.type)) {
+        inst.type = InstType::RegImm;
+
+        inst.lhs.type = Reg;
+        inst.rhs.type = imm8;
+
+        // check for the first register
+        m_tokenizer->getNext();
+        if (!REGISTERS.contains(m_tkn->string_value)) {
+            std::println(stderr,"[Error] Expected a Register");
+            exit(1);
+        }
+        inst.lhs.opcode = REG_CODES.at(m_tkn->string_value);
+
+        // check or the comma
+        if (!m_tokenizer->getAndExpectNext(TokenType::Comma)) {
+            std::println(stderr,"[Error] Expected a Comma");
+            exit(1);
+        }
+
+        // check for the immediate
+        m_tokenizer->getNext();
+        if (m_tkn->type != TokenType::IntLit) {
+            std::println(stderr,"[Error] Expected a Int Literal");
+            exit(1);
+        }
+        inst.rhs.int_value = m_tkn->int_value;
+
+
+        // Move to to the next token
+        m_tokenizer->getNext();
     } else {
         std::println(stderr,"[Error] Instruction {} is not supported yet",inst_tkn.string_value);
         exit(1);

@@ -17,11 +17,8 @@ enum class InstType {
     NoOperand,
     OneReg,
     TwoReg,
-    Label,
-    Pair,
-    Imm,
-    Address,
-    Data
+    RegImm,
+    Imm
 };
 
 class InstData {
@@ -36,6 +33,7 @@ class Operand {
 public:
     OperandType type;
     uint8_t opcode;
+    int8_t int_value;
 };
 
 class Instruction {
@@ -110,18 +108,16 @@ const std::map<TokenType, InstData> INST_ONE_REG = {
 const std::map<TokenType, InstData> INST_TWO_REG = {
     {TokenType::Inst_MOV, {Reg, Reg, 1, 0b01}}
 };
-
+const std::map<TokenType, InstData> INST_REG_IMM = {
+    {TokenType::Inst_MVI,  {Reg,  imm8, 2, 0b00000110}},
+};
 // -------- 2-BYTE instructions with immediate --------
-const std::map<std::string, InstData> INST_IMMEDIATE {
-    {"MVI",  {Reg,  imm8, 2, 0b00000110}}, // SHIFT Reg << 3, (parser should expect Reg at bits 3,4,5)
-    {"ADI",  {imm8, None, 2, 0b11000110}},
-    {"ACI",  {imm8, None, 2, 0b11001110}},
-    {"SUI",  {imm8, None, 2, 0b11010110}},
-    {"SBI",  {imm8, None, 2, 0b11011110}},
-    {"ANI",  {imm8, None, 2, 0b11100110}},
-    {"XRI",  {imm8, None, 2, 0b11101110}},
-    {"ORI",  {imm8, None, 2, 0b11110110}},
-    {"CPI",  {imm8, None, 2, 0b11111110}},
-    {"IN",   {imm8, None, 2, 0b11011011}},
-    {"OUT",  {imm8, None, 2, 0b11010011}}
+const std::map<TokenType, InstData> INST_IMMEDIATE = {
+    // SHIFT Reg << 3, (parser should expect Reg at bits 3,4,5)
+    {TokenType::Inst_ADI,  {imm8, None, 2, 0b11000110}},
+    {TokenType::Inst_ACI,  {imm8, None, 2, 0b11001110}},
+    {TokenType::Inst_SUI,  {imm8, None, 2, 0b11010110}},
+    {TokenType::Inst_SBI,  {imm8, None, 2, 0b11011110}},
+    {TokenType::Inst_IN,   {imm8, None, 2, 0b11011011}},
+    {TokenType::Inst_OUT,  {imm8, None, 2, 0b11010011}}
 };
