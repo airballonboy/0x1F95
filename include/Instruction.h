@@ -1,5 +1,6 @@
 #pragma once
 
+#include "token.h"
 #include <cstdint>
 #include <iostream>
 #include <map>
@@ -34,13 +35,15 @@ public:
 class Operand {
 public:
     OperandType type;
+    uint8_t opcode;
 };
 
 class Instruction {
 public:
     InstType type;
-    Operand lhs;
-    Operand rhs;
+    TokenType token_type;
+    Operand lhs = Operand(None);
+    Operand rhs = Operand(None);
 };
 
 const std::map<std::string, uint8_t> REG_CODES = {
@@ -62,50 +65,50 @@ const std::map<std::string, uint8_t> RP_CODES = {
     {"PSW", 0b11} // may get removed
 };
 
-const std::map<std::string, InstData> INST_NO_OPERAND = {
+const std::map<TokenType, InstData> INST_NO_OPERAND = {
     // -------- 1-BYTE instructions with no operands --------
-    {"CMA",{None, None, 1, 0x2F}},
-    {"CMC", {None, None, 1, 0x3F}},
-    {"DAA", {None, None, 1, 0x27}},
-    {"DI", {None, None, 1, 0xF3}},
-    {"EI", {None, None, 1, 0xFB}},
-    {"HLT", {None, None, 1, 0x76}},
-    {"NOP", {None, None, 1, 0x00}},
-    {"PCHL", {None, None, 1, 0xE9}},
-    {"RAL", {None, None, 1, 0x17}},
-    {"RAR", {None, None, 1, 0x1F}},
-    {"RC", {None, None, 1, 0xD8}},
-    {"RET", {None, None, 1, 0xC9}},
-    {"RIM", {None, None, 1, 0x20}},
-    {"RLC", {None, None, 1, 0x07}},
-    {"RM", {None, None, 1, 0xF8}},
-    {"RNC", {None, None, 1, 0xD0}},
-    {"RNZ", {None, None, 1, 0xC0}},
-    {"RP", {None, None, 1, 0xF0}},
-    {"RPE", {None, None, 1, 0xE8}},
-    {"RPO", {None, None, 1, 0xE0}},
-    {"RRC", {None, None, 1, 0x0F}},
-    {"RZ", {None, None, 1, 0xC8}},
-    {"STC", {None, None, 1, 0x37}},
-    {"XCHG", {None, None, 1, 0xEB}},
-    {"XTHL", {None, None, 1, 0xE3}}
+    {TokenType::Inst_CMA,{None, None, 1, 0x2F}},
+    {TokenType::Inst_CMC, {None, None, 1, 0x3F}},
+    {TokenType::Inst_DAA, {None, None, 1, 0x27}},
+    {TokenType::Inst_DI, {None, None, 1, 0xF3}},
+    {TokenType::Inst_EI, {None, None, 1, 0xFB}},
+    {TokenType::Inst_HLT, {None, None, 1, 0x76}},
+    {TokenType::Inst_NOP, {None, None, 1, 0x00}},
+    {TokenType::Inst_PCHL, {None, None, 1, 0xE9}},
+    {TokenType::Inst_RAL, {None, None, 1, 0x17}},
+    {TokenType::Inst_RAR, {None, None, 1, 0x1F}},
+    {TokenType::Inst_RC, {None, None, 1, 0xD8}},
+    {TokenType::Inst_RET, {None, None, 1, 0xC9}},
+    {TokenType::Inst_RIM, {None, None, 1, 0x20}},
+    {TokenType::Inst_RLC, {None, None, 1, 0x07}},
+    {TokenType::Inst_RM, {None, None, 1, 0xF8}},
+    {TokenType::Inst_RNC, {None, None, 1, 0xD0}},
+    {TokenType::Inst_RNZ, {None, None, 1, 0xC0}},
+    {TokenType::Inst_RP, {None, None, 1, 0xF0}},
+    {TokenType::Inst_RPE, {None, None, 1, 0xE8}},
+    {TokenType::Inst_RPO, {None, None, 1, 0xE0}},
+    {TokenType::Inst_RRC, {None, None, 1, 0x0F}},
+    {TokenType::Inst_RZ, {None, None, 1, 0xC8}},
+    {TokenType::Inst_STC, {None, None, 1, 0x37}},
+    {TokenType::Inst_XCHG, {None, None, 1, 0xEB}},
+    {TokenType::Inst_XTHL, {None, None, 1, 0xE3}}
 };
     // -------- 1-BYTE instructions with one register --------
-    const std::map<std::string, InstData> INST_ONE_REG = {
-        {"ADC", {Reg, None, 1, 0x88}},
-        {"ADD", {Reg, None, 1, 0x80}},
-        {"ANA", {Reg, None, 1, 0xA0}},
-        {"CMP", {Reg, None, 1, 0xB8}},
-        {"DCR", {Reg, None, 1, 0x05}},
-        {"INR", {Reg, None, 1, 0x04}},
-        {"ORA", {Reg, None, 1, 0xB0}},
-        {"SBB", {Reg, None, 1, 0x98}},
-        {"SUB", {Reg, None, 1, 0x90}},
-        {"XRA", {Reg, None, 1, 0xA8}}
+    const std::map<TokenType, InstData> INST_ONE_REG = {
+        {TokenType::Inst_ADC, {Reg, None, 1, 0x88}},
+        {TokenType::Inst_ADD, {Reg, None, 1, 0b10000}},
+        {TokenType::Inst_ANA, {Reg, None, 1, 0xA0}},
+        {TokenType::Inst_CMP, {Reg, None, 1, 0xB8}},
+        {TokenType::Inst_DCR, {Reg, None, 1, 0x05}},
+        {TokenType::Inst_INR, {Reg, None, 1, 0x04}},
+        {TokenType::Inst_ORA, {Reg, None, 1, 0xB0}},
+        {TokenType::Inst_SBB, {Reg, None, 1, 0x98}},
+        {TokenType::Inst_SUB, {Reg, None, 1, 0x90}},
+        {TokenType::Inst_XRA, {Reg, None, 1, 0xA8}}
 };
     // -------- 1-BYTE instructions with two registers --------
-    const std::map<std::string, InstData> INST_TWO_REG = {
-        {"MOV", {Reg, Reg, 1, 0x40}}
+    const std::map<TokenType, InstData> INST_TWO_REG = {
+        {TokenType::Inst_MOV, {Reg, Reg, 1, 0b01}}
     };
 
     // -------- TODO: REST OF INSTRUCTIONS --------

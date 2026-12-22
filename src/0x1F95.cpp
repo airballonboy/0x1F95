@@ -1,3 +1,4 @@
+#include "codegen.h"
 #include "parser.h"
 #include <string>
 #include <print>
@@ -12,7 +13,13 @@ int main(int argc, char** argv) {
     Tokenizer tokenizer(file);
     Parser parser(tokenizer);
 
-    parser.parse();
+    auto prog = parser.parse();
+    for (auto& inst : prog.insts) {
+        std::println("{}", printableToken.at(inst.token_type));
+    }
+    CodeGen codegen = CodeGen(prog);
+    codegen.generate("./output.o");
+
     //while (!tokenizer.expectCurrent(TokenType::EndOfFile)) {
     //    Loc loc = tokenizer.currentToken->loc;
     //    std::println("{}:{}:{}, {}", loc.inputPath, loc.line, loc.offset, printableToken.at(tokenizer.currentToken->type));
