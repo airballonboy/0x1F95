@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <iostream>
 #include <map>
+#include <string>
 
 enum OperandType {
     None,
@@ -31,13 +32,15 @@ const std::map<std::string, uint8_t> REG_CODES = {
 };
 
 const std::map<std::string, uint8_t> RP_CODES = {
-    {"B", 0b000},
-    {"D", 0b001},
-    {"SP", 0b010}
+    {"B", 0b00},
+    {"D", 0b01},
+    {"H", 0b10},
+    {"SP", 0b11},
+    {"PSW", 0b11} // may get removed
 };
 
 const std::map<std::string, InstData> INST_NO_OPERAND = {
-    // 1-byte instructions that require no operands
+    // -------- 1-BYTE instructions with no operands --------
     {"CMA",{None, None, 1, 0x2F}},
     {"CMC", {None, None, 1, 0x3F}},
     {"DAA", {None, None, 1, 0x27}},
@@ -62,11 +65,8 @@ const std::map<std::string, InstData> INST_NO_OPERAND = {
     {"RZ", {None, None, 1, 0xC8}},
     {"STC", {None, None, 1, 0x37}},
     {"XCHG", {None, None, 1, 0xEB}},
-    {"XTHL", {None, None, 1, 0xE3}}
-};
-
-const std::map<std::string, InstData> INST_ONE_REG = {
-    // 1-byte instructions that require one register
+    {"XTHL", {None, None, 1, 0xE3}},
+    // -------- 1-BYTE instructions with one register --------
     {"ADC", {Reg, None, 1, 0x88}},
     {"ADD", {Reg, None, 1, 0x80}},
     {"ANA", {Reg, None, 1, 0xA0}},
@@ -76,11 +76,38 @@ const std::map<std::string, InstData> INST_ONE_REG = {
     {"ORA", {Reg, None, 1, 0xB0}},
     {"SBB", {Reg, None, 1, 0x98}},
     {"SUB", {Reg, None, 1, 0x90}},
-    {"XRA", {Reg, None, 1, 0xA8}}
-};
-
-const std::map<std::string, InstData> INST_TWO_REG = {
+    {"XRA", {Reg, None, 1, 0xA8}},
+    // -------- 1-BYTE instructions with two registers --------
     {"MOV", {Reg, Reg, 1, 0x40}},
+    // -------- 1-BYTE instructions with one register pair --------
+    {"INX", {Rp, None, 1, 0x03}},
+    {"DCX", {Rp, None, 1, 0x0B}},
+    {"DAD", {Rp, None, 1, 0x09}},
+    // -------- one Rp but with exceptions --------
+    {"POP", {Rp, None, 1, 0xC1}},  // Takes B, D, H, PSW (A + F) ONLY
+    {"PUSH", {Rp, None, 1, 0xC5}}, // Takes B, D, H, PSW (A + F) ONLY
+    // MAKE SURE TO CHECK IF THE OPERAND == SP, return false; ^
+    {"STAX", {Rp, None, 1, 0x02}},
+    {"LDAX", {Rp, None, 1, 0x0A}},
+    // -------- 1-BYTE instruction with one immediate --------
+    // -------- 2-BYTE instructions with immediate --------
+    {"MVI",  {Reg,  imm8, 2, 0x06}}, // SHIFT Reg << 3, (parser should expect Reg at bits 3,4,5)
+    {"ADI",  {imm8, None, 2, 0xC6}},
+    {"ACI",  {imm8, None, 2, 0xCE}},
+    {"SUI",  {imm8, None, 2, 0xD6}},
+    {"SBI",  {imm8, None, 2, 0xDE}},
+    {"ANI",  {imm8, None, 2, 0xE6}},
+    {"XRI",  {imm8, None, 2, 0xEE}},
+    {"ORI",  {imm8, None, 2, 0xF6}},
+    {"CPI",  {imm8, None, 2, 0xFE}},
+    {"IN",   {imm8, None, 2, 0xDB}},
+    {"OUT",  {imm8, None, 2, 0xD3}},
+
+    // -------- 3-BYTE instructions with one register pair --------
+
+
+
+
 };
 
 
