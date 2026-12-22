@@ -28,7 +28,7 @@ Instruction Parser::parseInstruction()
 
         m_tokenizer->getNext();
         if (!REGISTERS.contains(m_tkn->string_value)) {
-            std::println(stderr,"[Error] Expected a Register");
+            std::println(stderr,"[Error] Expected a Register but got `{}`", m_tkn->string_value);
             exit(1);
         }
         inst.lhs.opcode = REG_CODES.at(m_tkn->string_value);
@@ -44,7 +44,7 @@ Instruction Parser::parseInstruction()
         // check for the first register
         m_tokenizer->getNext();
         if (!REGISTERS.contains(m_tkn->string_value)) {
-            std::println(stderr,"[Error] Expected a Register");
+            std::println(stderr,"[Error] Expected a Register but got `{}`", m_tkn->string_value);
             exit(1);
         }
         inst.lhs.opcode = REG_CODES.at(m_tkn->string_value);
@@ -129,9 +129,9 @@ Program Parser::parse() {
         if (is_instruction(*m_tkn)) {
             program.insts.push_back(parseInstruction());
         } else if (m_tkn->type == TokenType::ID) {
-            if (!m_tokenizer->getAndExpectNext(TokenType::Colon))
-                std::println("Expected Token `:` but got {}", printableToken.at(m_tkn->type));
-            std::println("[Warning] We don't support Labels so it will be ommited");
+            if (m_tkn->string_value != "EXIT") {
+                std::println("[Error] We don't support that Instruction yet");
+            }
             m_tokenizer->getNext();
         } else {
             std::println(stderr, "[Error] Unknown Top-Level Token of type `{}`", printableToken.at(m_tkn->type));
