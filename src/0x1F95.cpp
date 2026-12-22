@@ -1,4 +1,4 @@
-#include <stdio.h>
+#include "parser.h"
 #include <string>
 #include <print>
 #include <tokenizer.h>
@@ -10,9 +10,12 @@ int main(int argc, char** argv) {
     }
     std::string file = argv[1];
     Tokenizer tokenizer(file);
-    while (!tokenizer.expectCurrent(TokenType::EndOfFile)) {
-        Loc loc = tokenizer.currentToken->loc;
-        std::println("{}:{}:{}, {}", loc.inputPath, loc.line, loc.offset, printableToken.at(tokenizer.currentToken->type));
-        tokenizer.getNext();
-    }
+    Parser parser(tokenizer);
+
+    parser.parse();
+    //while (!tokenizer.expectCurrent(TokenType::EndOfFile)) {
+    //    Loc loc = tokenizer.currentToken->loc;
+    //    std::println("{}:{}:{}, {}", loc.inputPath, loc.line, loc.offset, printableToken.at(tokenizer.currentToken->type));
+    //    tokenizer.getNext();
+    //}
 }
