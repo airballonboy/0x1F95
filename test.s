@@ -1,0 +1,4 @@
+MOV H, A
+ADD H
+MVI A, 41H
+ACI 12H
