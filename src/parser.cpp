@@ -8,7 +8,7 @@ bool is_instruction(Token tkn) {
 }
 
 Instruction Parser::parseInstruction() {
-
+    // TODO: add an if statment that seperates each kind of instrution and if the function accepts reg or two reg expect them from the tokenizer
 }
 Program Parser::parse() {
     Program program;
