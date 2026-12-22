@@ -55,13 +55,13 @@ const std::map<std::string, uint8_t> REG_CODES = {
     {"A", 0b111}
 };
 
-const std::map<std::string, uint8_t> RP_CODES = {
-    {"B", 0b00},
-    {"D", 0b01},
-    {"H", 0b10},
-    {"SP", 0b11},
-    {"PSW", 0b11} // may get removed
-};
+//const std::map<std::string, uint8_t> RP_CODES = {
+//    {"B", 0b00},
+//    {"D", 0b01},
+//    {"H", 0b10},
+//    {"SP", 0b11},
+//    {"PSW", 0b11} // may get removed
+//};
 
 const std::map<TokenType, InstData> INST_NO_OPERAND = {
     // -------- 1-BYTE instructions with no operands --------
