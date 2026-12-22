@@ -12,12 +12,35 @@ enum OperandType {
     imm8
 };
 
+enum class InstType {
+    NoOperand,
+    OneReg,
+    TwoReg,
+    Label,
+    Pair,
+    Imm,
+    Address,
+    Data
+};
+
 class InstData {
 public:
     OperandType operand_1;
     OperandType operand_2;
     uint8_t size;
     uint8_t opcode;
+};
+
+class Operand {
+public:
+    OperandType type;
+};
+
+class Instruction {
+public:
+    InstType type;
+    Operand lhs;
+    Operand rhs;
 };
 
 const std::map<std::string, uint8_t> REG_CODES = {
@@ -113,24 +136,7 @@ const std::map<std::string, InstData> INST_NO_OPERAND = {
 
 // MOV > 01 DDD SSS (ENCODING PATTERN)
 
-enum class InstType {
-    NoOperand,
-    OneReg,
-    TwoReg,
-    Label,
-    Pair,
-    Imm,
-    Address,
-    Data
-};
 
-class Operand {
-public:
-    OperandType type;
-};
-class Instruction {
-public:
-    InstType type;
-    Operand lhs;
-    Operand rhs;
-};
+
+
+
