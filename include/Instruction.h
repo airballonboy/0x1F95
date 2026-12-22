@@ -110,27 +110,33 @@ const std::map<std::string, InstData> INST_NO_OPERAND = {
 
     // -------- TODO: REST OF INSTRUCTIONS --------
 
-    const std::map<std::string, InstData> TODO_REMOVE_LATER{
+    // -------- 1-BYTE instructions with register pairs --------
+    const std::map<std::string, InstData> INST_REG_PAIR {
         {"INX", {Rp, None, 1, 0x03}},
-    {"DCX", {Rp, None, 1, 0x0B}},
-    {"DAD", {Rp, None, 1, 0x09}},
-    // -------- one Rp but with exceptions --------
-    {"POP", {Rp, None, 1, 0xC1}},  // Takes B, D, H, PSW (A + F) ONLY
-    {"PUSH", {Rp, None, 1, 0xC5}}, // Takes B, D, H, PSW (A + F) ONLY
-    // MAKE SURE TO CHECK IF THE OPERAND == SP, return false; ^
-    {"STAX", {Rp, None, 1, 0x02}},
-    {"LDAX", {Rp, None, 1, 0x0A}},
+        {"DCX", {Rp, None, 1, 0x0B}},
+        {"DAD", {Rp, None, 1, 0x09}}
+    };
+    // -------- 1-BYTE instruction > Rp with exceptions --------
+    const std::map<std::string, InstData> INST_REG_PAIR_EXCEPT {
+        {"POP", {Rp, None, 1, 0xC1}},  // Takes B, D, H, PSW (A + F) ONLY
+        {"PUSH", {Rp, None, 1, 0xC5}}, // Takes B, D, H, PSW (A + F) ONLY
+        // MAKE SURE TO CHECK IF THE OPERAND == SP, return false; ^
+        {"STAX", {Rp, None, 1, 0x02}},
+        {"LDAX", {Rp, None, 1, 0x0A}}
+    };
+
     // -------- 1-BYTE instruction with one immediate --------
     // -------- 2-BYTE instructions with immediate --------
-    {"MVI",  {Reg,  imm8, 2, 0x06}}, // SHIFT Reg << 3, (parser should expect Reg at bits 3,4,5)
-    {"ADI",  {imm8, None, 2, 0xC6}},
-    {"ACI",  {imm8, None, 2, 0xCE}},
-    {"SUI",  {imm8, None, 2, 0xD6}},
-    {"SBI",  {imm8, None, 2, 0xDE}},
-    {"ANI",  {imm8, None, 2, 0xE6}},
-    {"XRI",  {imm8, None, 2, 0xEE}},
-    {"ORI",  {imm8, None, 2, 0xF6}},
-    {"CPI",  {imm8, None, 2, 0xFE}},
-    {"IN",   {imm8, None, 2, 0xDB}},
-    {"OUT",  {imm8, None, 2, 0xD3}},
-};
+    const std::map<std::string, InstData> INST_IMMEDIATE {
+        {"MVI",  {Reg,  imm8, 2, 0x06}}, // SHIFT Reg << 3, (parser should expect Reg at bits 3,4,5)
+        {"ADI",  {imm8, None, 2, 0xC6}},
+        {"ACI",  {imm8, None, 2, 0xCE}},
+        {"SUI",  {imm8, None, 2, 0xD6}},
+        {"SBI",  {imm8, None, 2, 0xDE}},
+        {"ANI",  {imm8, None, 2, 0xE6}},
+        {"XRI",  {imm8, None, 2, 0xEE}},
+        {"ORI",  {imm8, None, 2, 0xF6}},
+        {"CPI",  {imm8, None, 2, 0xFE}},
+        {"IN",   {imm8, None, 2, 0xDB}},
+        {"OUT",  {imm8, None, 2, 0xD3}}
+    };
